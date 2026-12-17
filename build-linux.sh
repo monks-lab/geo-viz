@@ -1,12 +1,46 @@
 #!/usr/bin/env bash
-# GeoViz Pro - Linux production build (Debian .deb / Fedora .rpm / AppImage)
+# GeoViz Studio - Linux production build (Debian .deb / Fedora .rpm / AppImage)
 #
 # Prerequisites:
-#   - .NET 8 SDK, Rust, Tauri CLI (`cargo install tauri-cli --version "^2.0" --locked`)
-#   - libwebkit2gtk-4.1-dev, libgtk-3-dev, librsvg2-dev, patchelf, libsoup-3.0-dev
+#   - Node.js 20+ and npm
+#   - Rust toolchain (rustup / cargo)
+#   - Tauri CLI (`cargo install tauri-cli --version "^2.0" --locked`) or `npx @tauri-apps/cli`
+#   - libwebkit2gtk-4.1-dev, libappindicator3-dev, libgtk-3-dev, librsvg2-dev, patchelf, libsoup-3.0-dev, libssl-dev
 #
 # Usage: ./build-linux.sh [bundle-list]   (default: "deb,rpm,appimage")
 set -euo pipefail
+
+# Prerequisite checks
+if ! command -v node >/dev/null 2>&1; then
+    echo "error: Node.js 20+ is required, but 'node' was not found in PATH." >&2
+    exit 1
+fi
+NODE_VERSION="$(node -v)"
+NODE_MAJOR="${NODE_VERSION#v}"
+NODE_MAJOR="${NODE_MAJOR%%.*}"
+if [[ ! "$NODE_MAJOR" =~ ^[0-9]+$ ]] || (( NODE_MAJOR < 20 )); then
+    echo "error: Node.js 20+ is required (found ${NODE_VERSION})." >&2
+    exit 1
+fi
+if ! command -v npm >/dev/null 2>&1; then
+    echo "error: npm is required, but 'npm' was not found in PATH." >&2
+    exit 1
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "error: Rust / Cargo is required, but 'cargo' was not found in PATH." >&2
+    exit 1
+fi
+
+# Prefer cargo-tauri; fall back to npx @tauri-apps/cli@^2
+if cargo tauri --version >/dev/null 2>&1; then
+    TAURI_CMD=(cargo tauri)
+elif command -v npx >/dev/null 2>&1; then
+    echo "[info] cargo-tauri not found; falling back to npx @tauri-apps/cli@^2"
+    TAURI_CMD=(npx --yes @tauri-apps/cli@^2)
+else
+    echo "error: Tauri CLI not found. Install via 'cargo install tauri-cli --version \"^2.0\" --locked' or ensure 'npx' is available." >&2
+    exit 1
+fi
 
 ALL_BUNDLES="${1:-deb,rpm,appimage}"
 VERSION="$(grep -oP '(?<="version": ")[^"]+' src-tauri/tauri.conf.json | head -1)"
@@ -17,16 +51,27 @@ echo "========================================="
 echo " Building GeoViz v${VERSION} for Linux (${ALL_BUNDLES})"
 echo "========================================="
 
+# Install frontend dependencies from lockfile (skip redundant install in CI when already installed)
+if [[ -n "${CI:-}" && -d "node_modules" ]]; then
+    echo "[info] CI detected with node_modules present; skipping redundant npm ci."
+else
+    echo "[step] Installing frontend dependencies (npm ci)..."
+    npm ci
+fi
+
 # Split requested bundles: pure-native bundles must succeed hard; a list
 # containing appimage is allowed to fail because we have a robust fallback
 # (some tauri-cli/linuxdeploy combos mis-stage binaries).
-NATIVE_BUNDLES="$(printf '%s' "$ALL_BUNDLES" | sed 's/appimage,//g; s/,appimage//g')"
+# The React + Vite frontend builds automatically via beforeBuildCommand in tauri.conf.json.
+NATIVE_BUNDLES="$(printf '%s' "$ALL_BUNDLES" | sed 's/appimage,//g; s/,appimage//g; s/^appimage$//')"
 if [[ -n "$NATIVE_BUNDLES" ]]; then
     if [[ ",$ALL_BUNDLES," == *,appimage,* ]]; then
-        cargo tauri build --bundles "$NATIVE_BUNDLES,appimage" || true
+        "${TAURI_CMD[@]}" build --bundles "$NATIVE_BUNDLES,appimage" || true
     else
-        cargo tauri build --bundles "$NATIVE_BUNDLES"
+        "${TAURI_CMD[@]}" build --bundles "$NATIVE_BUNDLES"
     fi
+elif [[ ",$ALL_BUNDLES," == *,appimage,* ]]; then
+    "${TAURI_CMD[@]}" build --bundles appimage || true
 fi
 
 if [[ ",$ALL_BUNDLES," != *,appimage,* ]]; then
@@ -52,7 +97,7 @@ if [[ ! -f "$LINUXDEPLOY" ]]; then
     curl -fsSL -o "$LINUXDEPLOY" \
         https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
     curl -fsSL -o "$PLUGIN_APPIMAGE" \
-        https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage
+        https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage
     chmod +x "$LINUXDEPLOY" "$PLUGIN_APPIMAGE"
 fi
 

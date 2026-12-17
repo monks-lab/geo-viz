@@ -1,11 +1,13 @@
 //! Geoprocessing execution engine.
 //!
-//! Centralizes dataset resolution, timing, history logging and result
-//! assembly; individual tools only contribute a pure compute function.
+//! Runs ALL CPU-intensive vector and raster computation on `tokio::task::spawn_blocking`,
+//! preserves raster `nodata`, logs compact sanitized history entries (without
+//! multi-MB inline payloads), and populates `structured_metrics` + `run_id`.
 
 use crate::db::AppDb;
 use crate::error::{AppError, AppResult};
 use crate::gis::raster::RasterGrid;
+use crate::gis::validate::now_rfc3339;
 use crate::gis::{
     bbox::calculate_bounding_boxes, buffer::calculate_buffer, centroid::calculate_centroids,
     convex_hull::calculate_convex_hull, distance_matrix::calculate_nearest_neighbors,
@@ -14,14 +16,13 @@ use crate::gis::{
     spatial_binning::calculate_spatial_binning, spatial_query::execute_spatial_query,
     spatial_statistics, table_join, topology,
 };
-use crate::models::{CalculationHistory, RasterSummary, SpatialAnalysisResult};
-use chrono::Utc;
+use crate::models::{CalculationHistory, RasterSummary, SpatialAnalysisResult, StructuredMetric};
 use geojson::{FeatureCollection, GeoJson};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 use std::time::Instant;
 use uuid::Uuid;
 
-/// Supported geoprocessing tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
     Buffer,
@@ -56,10 +57,11 @@ pub enum ToolKind {
     D8Flow,
     ZonalStats,
     Viewshed,
+    Contours,
 }
 
 impl ToolKind {
-    fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
             ToolKind::Buffer => "Buffer Analysis",
             ToolKind::ConvexHull => "Convex Hull",
@@ -87,16 +89,16 @@ impl ToolKind {
             ToolKind::OdMatrix => "OD Cost Matrix",
             ToolKind::TopologyCheck => "Topology Validation",
             ToolKind::JoinCsv => "CSV Attribute Join",
-            ToolKind::Slope => "Slope / Aspect / Hillshade",
+            ToolKind::Slope => "Slope Surface",
             ToolKind::Hillshade => "Hillshade",
             ToolKind::RasterCalculator => "Raster Calculator",
             ToolKind::D8Flow => "D8 Flow Direction & Accumulation",
             ToolKind::ZonalStats => "Zonal Statistics",
             ToolKind::Viewshed => "Viewshed",
+            ToolKind::Contours => "Contour Lines",
         }
     }
 
-    /// Short key used by the frontend and calculation history log.
     pub fn key(self) -> &'static str {
         match self {
             ToolKind::Buffer => "buffer",
@@ -131,48 +133,37 @@ impl ToolKind {
             ToolKind::D8Flow => "d8_flow",
             ToolKind::ZonalStats => "zonal_stats",
             ToolKind::Viewshed => "viewshed",
+            ToolKind::Contours => "contours",
         }
     }
 }
 
-/// User-supplied parameters for a tool run. Irrelevant fields are ignored.
-#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ToolParams {
-    // Buffer
     pub distance_meters: Option<f64>,
     pub steps: Option<usize>,
-    // Convex hull / bounding box
     #[serde(default)]
     pub per_feature: bool,
-    // Simplify
     pub tolerance_deg: Option<f64>,
-    // Spatial binning
     pub grid_type: Option<String>,
     pub cell_size_km: Option<f64>,
-    // Random points
     pub count: Option<usize>,
     #[serde(default)]
     pub restrict_to_polygons: bool,
-    // Spatial query
     pub filter_dataset_id: Option<String>,
     pub filter_geojson: Option<String>,
     pub spatial_relation: Option<String>,
     pub attribute_field: Option<String>,
     pub attribute_op: Option<String>,
     pub attribute_val: Option<String>,
-    // Overlay / dissolve / spatial join
     pub operation: Option<String>,
     pub group_field: Option<String>,
-    // Spatial statistics
-    pub statistic: Option<String>,
     pub explanatory_csv: Option<String>,
     pub band_meters: Option<f64>,
-    // Geostatistics
     pub idw_power: Option<f64>,
     pub max_neighbors: Option<usize>,
     pub variogram_model: Option<String>,
-    // Network
     pub start_lng: Option<f64>,
     pub start_lat: Option<f64>,
     pub end_lng: Option<f64>,
@@ -180,11 +171,9 @@ pub struct ToolParams {
     pub algorithm: Option<String>,
     pub max_distance_m: Option<f64>,
     pub target_dataset_id: Option<String>,
-    // Table join
     pub key_field: Option<String>,
     pub csv_key: Option<String>,
     pub csv_text: Option<String>,
-    // Raster analysis
     pub raster_id: Option<String>,
     pub second_raster_id: Option<String>,
     pub expression: Option<String>,
@@ -193,10 +182,30 @@ pub struct ToolParams {
     pub observer_lng: Option<f64>,
     pub observer_lat: Option<f64>,
     pub observer_height_m: Option<f64>,
+    pub contour_interval: Option<f64>,
 }
 
-/// Execute a tool end-to-end: resolve inputs, compute, persist history entry
-/// (non-fatal on failure) and return the analysis result.
+impl ToolParams {
+    /// Strip bulky inline payloads (`filter_geojson`, `csv_text`) before logging
+    /// parameters to the SQLite `calculations` history table.
+    fn compact_for_history(&self) -> JsonValue {
+        let mut copy = self.clone();
+        if let Some(ref raw) = copy.filter_geojson {
+            if raw.len() > 256 {
+                copy.filter_geojson = Some(format!("<inline GeoJSON {} bytes>", raw.len()));
+            }
+        }
+        if let Some(ref csv) = copy.csv_text {
+            if csv.len() > 256 {
+                copy.csv_text = Some(format!("<inline CSV {} bytes>", csv.len()));
+            }
+        }
+        serde_json::to_value(copy).unwrap_or(JsonValue::Null)
+    }
+}
+
+/// Execute a geoprocessing tool end-to-end on the blocking threadpool.
+#[tracing::instrument(skip(db, params, raw_geojson), fields(tool = kind.key()))]
 pub async fn run_tool(
     db: &AppDb,
     kind: ToolKind,
@@ -207,47 +216,54 @@ pub async fn run_tool(
 ) -> AppResult<SpatialAnalysisResult> {
     let started = Instant::now();
 
-    // Raster tools resolve a stored grid instead of a vector dataset.
     if is_raster_kind(kind) {
         return run_raster_tool(db, kind, params, tab_id, started).await;
     }
 
     let fc = resolve_fc(db, dataset_id.as_deref(), raw_geojson.as_deref()).await?;
     let filter_fc = resolve_filter_fc(db, kind, &params).await?;
-    // OD destinations are a third input; resolve them in async context.
     let destinations = resolve_destinations_fc(db, kind, &params).await?;
-    let (out_fc, summary) = compute(kind, &fc, filter_fc, destinations, &params).await?;
-    let elapsed = started.elapsed().as_millis() as i64;
 
+    let params_for_compute = params.clone();
+    let (out_fc, summary, output_geojson) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let (out_fc, summary) =
+            compute_sync(kind, &fc, filter_fc, destinations, &params_for_compute)?;
+        let output_geojson = serde_json::to_string(&out_fc)?;
+        Ok((out_fc, summary, output_geojson))
+    })
+    .await??;
+
+    let elapsed = started.elapsed().as_millis() as i64;
+    let run_id = Uuid::new_v4().to_string();
+    let structured_metrics = build_structured_metrics(&summary);
     let layer_name = layer_name_for(kind, &params, out_fc.features.len());
+
     let result = SpatialAnalysisResult {
         tool_name: kind.title().to_string(),
         layer_name,
-        output_geojson: serde_json::to_string(&out_fc)?,
+        output_geojson,
         feature_count: out_fc.features.len(),
         execution_time_ms: elapsed,
         summary_metrics: summary.clone(),
+        structured_metrics,
+        run_id: Some(run_id.clone()),
     };
 
-    // History logging is best-effort: never fail an already-successful run.
     let _ = db
         .log_calculation(&CalculationHistory {
-            id: Uuid::new_v4().to_string(),
+            id: run_id,
             tab_id,
             tool_name: kind.key().to_string(),
-            parameters_json: serde_json::to_value(&params)
-                .unwrap_or(serde_json::Value::Null)
-                .to_string(),
+            parameters_json: params.compact_for_history().to_string(),
             result_summary_json: summary.to_string(),
             execution_time_ms: elapsed,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: now_rfc3339(),
         })
         .await;
 
     Ok(result)
 }
 
-/// Load input data either from inline GeoJSON or from a persisted dataset.
 async fn resolve_fc(
     db: &AppDb,
     dataset_id: Option<&str>,
@@ -255,15 +271,17 @@ async fn resolve_fc(
 ) -> AppResult<FeatureCollection> {
     if let Some(raw) = raw_geojson {
         if !raw.trim().is_empty() {
-            return parse_fc(raw);
+            let owned = raw.to_string();
+            return tokio::task::spawn_blocking(move || parse_fc(&owned)).await?;
         }
     }
     if let Some(id) = dataset_id {
         if !id.trim().is_empty() {
             if let Some(detail) = db.get_dataset_detail(id).await? {
-                return parse_fc(&detail.geojson);
+                let raw = detail.geojson;
+                return tokio::task::spawn_blocking(move || parse_fc(&raw)).await?;
             }
-            return Err(AppError::Parse(format!("dataset '{id}' was not found")));
+            return Err(AppError::NotFound(format!("dataset '{id}' was not found")));
         }
     }
     Err(AppError::Parse(
@@ -271,9 +289,6 @@ async fn resolve_fc(
     ))
 }
 
-/// Secondary inputs are resolved eagerly whenever supplied: spatial-query
-/// masks, distance-matrix targets, overlay boundaries, join targets,
-/// topology covers, OD origins and zonal polygons all use these fields.
 async fn resolve_filter_fc(
     db: &AppDb,
     kind: ToolKind,
@@ -293,14 +308,18 @@ async fn resolve_filter_fc(
     }
     if let Some(raw) = params.filter_geojson.as_deref() {
         if !raw.trim().is_empty() {
-            return parse_fc(raw).map(Some);
+            let owned = raw.to_string();
+            return tokio::task::spawn_blocking(move || parse_fc(&owned).map(Some)).await?;
         }
     }
     if let Some(id) = params.filter_dataset_id.as_deref() {
         if !id.trim().is_empty() {
             return match db.get_dataset_detail(id).await? {
-                Some(d) => parse_fc(&d.geojson).map(Some),
-                None => Err(AppError::Parse(format!(
+                Some(d) => {
+                    let raw = d.geojson;
+                    tokio::task::spawn_blocking(move || parse_fc(&raw).map(Some)).await?
+                }
+                None => Err(AppError::NotFound(format!(
                     "filter dataset '{id}' was not found"
                 ))),
             };
@@ -309,7 +328,6 @@ async fn resolve_filter_fc(
     Ok(None)
 }
 
-/// OD destinations are a third input resolved ahead of the sync compute.
 async fn resolve_destinations_fc(
     db: &AppDb,
     kind: ToolKind,
@@ -326,15 +344,18 @@ async fn resolve_destinations_fc(
         return Ok(None);
     };
     match db.get_dataset_detail(id).await? {
-        Some(d) => parse_fc(&d.geojson).map(Some),
-        None => Err(AppError::Parse(format!(
+        Some(d) => {
+            let raw = d.geojson;
+            tokio::task::spawn_blocking(move || parse_fc(&raw).map(Some)).await?
+        }
+        None => Err(AppError::NotFound(format!(
             "destination dataset '{id}' was not found"
         ))),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Raster (Spatial Analyst) tool execution
+// Raster (Spatial Analyst) execution on blocking pool
 // ---------------------------------------------------------------------------
 
 fn is_raster_kind(kind: ToolKind) -> bool {
@@ -346,15 +367,16 @@ fn is_raster_kind(kind: ToolKind) -> bool {
             | ToolKind::D8Flow
             | ToolKind::ZonalStats
             | ToolKind::Viewshed
+            | ToolKind::Contours
     )
 }
 
-fn grid_from_payload(payload: crate::models::RasterPayload) -> RasterGrid {
+pub fn grid_from_payload(payload: crate::models::RasterPayload) -> RasterGrid {
     RasterGrid {
         width: payload.summary.width,
         height: payload.summary.height,
         data: payload.data,
-        nodata: None,
+        nodata: payload.summary.nodata,
         bbox: (
             payload.summary.bbox.first().copied().unwrap_or(0.0),
             payload.summary.bbox.get(1).copied().unwrap_or(0.0),
@@ -364,14 +386,14 @@ fn grid_from_payload(payload: crate::models::RasterPayload) -> RasterGrid {
     }
 }
 
-async fn load_raster(db: &AppDb, id: Option<&str>, label: &str) -> AppResult<RasterGrid> {
-    let id = id.ok_or_else(|| {
+pub async fn load_raster(db: &AppDb, id: Option<&str>, label: &str) -> AppResult<RasterGrid> {
+    let id = id.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
         AppError::Parse(format!("{label} requires a raster (import a .tif first)"))
     })?;
     db.get_raster(id)
         .await?
         .map(grid_from_payload)
-        .ok_or_else(|| AppError::Parse(format!("raster '{id}' was not found")))
+        .ok_or_else(|| AppError::NotFound(format!("raster '{id}' was not found")))
 }
 
 async fn run_raster_tool(
@@ -381,172 +403,219 @@ async fn run_raster_tool(
     tab_id: String,
     started: Instant,
 ) -> AppResult<SpatialAnalysisResult> {
-    let (out_fc, summary, layer_name) = match kind {
-        ToolKind::Slope | ToolKind::Hillshade => {
-            let grid = load_raster(db, p.raster_id.as_deref(), "surface analysis").await?;
-            let mut result_grid = match kind {
-                ToolKind::Slope => raster::slope_degrees(&grid),
-                _ => raster::hillshade(
-                    &grid,
-                    p.azimuth.unwrap_or(315.0),
-                    p.altitude.unwrap_or(45.0),
-                ),
-            };
-            result_grid.bbox = grid.bbox;
-            let (count, min, max, mean) = raster::grid_summary(&result_grid);
-            let name = if kind == ToolKind::Slope {
-                "Slope (deg)"
-            } else {
-                "Hillshade"
-            };
-            let out = raster::grid_to_points(&result_grid, "value", 20_000);
-            let summary = serde_json::json!({
-                "product": name,
-                "raster": p.raster_id,
-                "cells": grid.width * grid.height,
-                "min": (min * 1000.0).round() / 1000.0,
-                "max": (max * 1000.0).round() / 1000.0,
-                "mean": (mean * 1000.0).round() / 1000.0,
-                "displayed_points": out.features.len(),
-                "sampled_of": count,
-                "azimuth": if kind == ToolKind::Hillshade { serde_json::json!(p.azimuth.unwrap_or(315.0)) } else { serde_json::Value::Null },
-                "altitude": if kind == ToolKind::Hillshade { serde_json::json!(p.altitude.unwrap_or(45.0)) } else { serde_json::Value::Null }
-            });
-            (out, summary, name.to_string())
+    let grid = load_raster(db, p.raster_id.as_deref(), kind.title()).await?;
+    let second_grid = if kind == ToolKind::RasterCalculator {
+        match p
+            .second_raster_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(id) => Some(load_raster(db, Some(id), "raster calculator").await?),
+            None => None,
         }
-        ToolKind::RasterCalculator => {
-            let a = load_raster(db, p.raster_id.as_deref(), "raster calculator").await?;
-            let b = match p.second_raster_id.as_deref().filter(|s| !s.is_empty()) {
-                Some(_) => {
-                    Some(load_raster(db, p.second_raster_id.as_deref(), "raster calculator").await?)
-                }
-                None => None,
-            };
-            let expr = p.expression.clone().unwrap_or_else(|| "a * 1.0".into());
-            let mut result_grid =
-                raster::raster_calculator(&expr, &a, b.as_ref()).map_err(AppError::Analysis)?;
-            result_grid.bbox = a.bbox;
-            let (_, min, max, mean) = raster::grid_summary(&result_grid);
-            let out = raster::grid_to_points(&result_grid, "value", 20_000);
-            let summary = serde_json::json!({
-                "expression": expr,
-                "cells": a.width * a.height,
-                "min": (min * 1000.0).round() / 1000.0,
-                "max": (max * 1000.0).round() / 1000.0,
-                "mean": (mean * 1000.0).round() / 1000.0,
-                "displayed_points": out.features.len()
-            });
-            (out, summary, format!("Map Algebra: {expr}"))
-        }
-        ToolKind::D8Flow => {
-            let grid = load_raster(db, p.raster_id.as_deref(), "D8 flow").await?;
-            let dirs = raster::d8_flow_direction(&grid);
-            let acc = raster::flow_accumulation(&grid).map_err(AppError::Analysis)?;
-            let mut dirs_out = dirs.clone();
-            dirs_out.bbox = grid.bbox;
-            let mut acc_out = acc.clone();
-            acc_out.bbox = grid.bbox;
-            let (_, acc_max, _, acc_mean) = raster::grid_summary(&acc);
-            let mut out = raster::grid_to_points(&dirs_out, "flow_dir_code", 10_000);
-            let acc_points = raster::grid_to_points(&acc_out, "accumulation", 10_000);
-            out.features.extend(acc_points.features);
-            let summary = serde_json::json!({
-                "cells": grid.width * grid.height,
-                "max_accumulation_cells": (acc_max * 10.0).round() / 10.0,
-                "mean_accumulation_cells": (acc_mean * 10.0).round() / 10.0,
-                "displayed_points": out.features.len()
-            });
-            (out, summary, "D8 Flow & Accumulation".to_string())
-        }
-        ToolKind::ZonalStats => {
-            let grid = load_raster(db, p.raster_id.as_deref(), "zonal statistics").await?;
-            let polygons = resolve_filter_fc(db, ToolKind::ZonalStats, &p)
+    } else {
+        None
+    };
+    let zonal_polys = if kind == ToolKind::ZonalStats {
+        Some(
+            resolve_filter_fc(db, ToolKind::ZonalStats, &p)
                 .await?
                 .ok_or_else(|| {
                     AppError::Parse("zonal statistics requires a polygon layer".into())
-                })?;
-            let (out, summary) =
-                raster::zonal_statistics(&grid, &polygons).map_err(AppError::Analysis)?;
-            (out, summary, "Zonal Statistics".to_string())
-        }
-        ToolKind::Viewshed => {
-            let grid = load_raster(db, p.raster_id.as_deref(), "viewshed").await?;
-            let result_grid = raster::viewshed(
-                &grid,
-                p.observer_lng
-                    .ok_or_else(|| AppError::Parse("observer_lng is required".into()))?,
-                p.observer_lat
-                    .ok_or_else(|| AppError::Parse("observer_lat is required".into()))?,
-                p.observer_height_m.unwrap_or(10.0),
-            );
-            let visible = result_grid.data.iter().filter(|&&v| v == 1.0).count();
-            let mut vs_out = result_grid.clone();
-            vs_out.bbox = grid.bbox;
-            let out = raster::grid_to_points(&vs_out, "visible", 20_000);
-            let summary = serde_json::json!({
-                "observer": [p.observer_lng, p.observer_lat],
-                "observer_height_m": p.observer_height_m.unwrap_or(10.0),
-                "visible_cells": visible,
-                "total_cells": grid.width * grid.height,
-                "visible_percent": ((visible as f64 / (grid.width * grid.height) as f64) * 1000.0).round() / 10.0,
-                "displayed_points": out.features.len()
-            });
-            (out, summary, "Viewshed".to_string())
-        }
-        _ => return Err(AppError::Analysis("unsupported raster tool".into())),
+                })?,
+        )
+    } else {
+        None
     };
 
+    let p_compute = p.clone();
+    let (out_fc, summary, layer_name, output_geojson) =
+        tokio::task::spawn_blocking(move || -> AppResult<_> {
+            let (out_fc, summary, layer_name) = match kind {
+                ToolKind::Slope | ToolKind::Hillshade => {
+                    let result_grid = match kind {
+                        ToolKind::Slope => raster::slope_degrees(&grid),
+                        _ => raster::hillshade(
+                            &grid,
+                            p_compute.azimuth.unwrap_or(315.0),
+                            p_compute.altitude.unwrap_or(45.0),
+                        ),
+                    };
+                    let (count, min, max, mean) = raster::grid_summary(&result_grid);
+                    let name = if kind == ToolKind::Slope {
+                        "Slope (deg)"
+                    } else {
+                        "Hillshade"
+                    };
+                    let out = raster::grid_to_points(&result_grid, "value", 20_000);
+                    let summary = serde_json::json!({
+                        "product": name,
+                        "raster": p_compute.raster_id,
+                        "cells": grid.width * grid.height,
+                        "min": (min * 1000.0).round() / 1000.0,
+                        "max": (max * 1000.0).round() / 1000.0,
+                        "mean": (mean * 1000.0).round() / 1000.0,
+                        "displayed_points": out.features.len(),
+                        "sampled_of": count,
+                        "azimuth": if kind == ToolKind::Hillshade { serde_json::json!(p_compute.azimuth.unwrap_or(315.0)) } else { JsonValue::Null },
+                        "altitude": if kind == ToolKind::Hillshade { serde_json::json!(p_compute.altitude.unwrap_or(45.0)) } else { JsonValue::Null }
+                    });
+                    (out, summary, name.to_string())
+                }
+                ToolKind::RasterCalculator => {
+                    let expr = p_compute
+                        .expression
+                        .clone()
+                        .unwrap_or_else(|| "a * 1.0".into());
+                    let result_grid =
+                        raster::raster_calculator(&expr, &grid, second_grid.as_ref())
+                            .map_err(AppError::Analysis)?;
+                    let (_, min, max, mean) = raster::grid_summary(&result_grid);
+                    let out = raster::grid_to_points(&result_grid, "value", 20_000);
+                    let summary = serde_json::json!({
+                        "expression": expr,
+                        "cells": grid.width * grid.height,
+                        "min": (min * 1000.0).round() / 1000.0,
+                        "max": (max * 1000.0).round() / 1000.0,
+                        "mean": (mean * 1000.0).round() / 1000.0,
+                        "displayed_points": out.features.len()
+                    });
+                    (out, summary, format!("Map Algebra: {expr}"))
+                }
+                ToolKind::D8Flow => {
+                    // Single pass: reuse D8 direction grid for accumulation!
+                    let dirs = raster::d8_flow_direction(&grid);
+                    let acc = raster::flow_accumulation_from_dirs(&grid, &dirs)
+                        .map_err(AppError::Analysis)?;
+                    // Fixed tuple destructuring: index 2 is MAX (v3 mistakenly bound index 1 = MIN!).
+                    let (_, _, acc_max, acc_mean) = raster::grid_summary(&acc);
+                    let mut out = raster::grid_to_points(&dirs, "flow_dir_code", 10_000);
+                    let acc_points = raster::grid_to_points(&acc, "accumulation", 10_000);
+                    out.features.extend(acc_points.features);
+                    let summary = serde_json::json!({
+                        "cells": grid.width * grid.height,
+                        "max_accumulation_cells": (acc_max * 10.0).round() / 10.0,
+                        "mean_accumulation_cells": (acc_mean * 10.0).round() / 10.0,
+                        "displayed_points": out.features.len()
+                    });
+                    (out, summary, "D8 Flow & Accumulation".to_string())
+                }
+                ToolKind::ZonalStats => {
+                    let polygons = zonal_polys.as_ref().unwrap();
+                    let (out, summary) =
+                        raster::zonal_statistics(&grid, polygons).map_err(AppError::Analysis)?;
+                    (out, summary, "Zonal Statistics".to_string())
+                }
+                ToolKind::Viewshed => {
+                    let obs_lng = p_compute
+                        .observer_lng
+                        .ok_or_else(|| AppError::Parse("observer_lng is required".into()))?;
+                    let obs_lat = p_compute
+                        .observer_lat
+                        .ok_or_else(|| AppError::Parse("observer_lat is required".into()))?;
+                    let obs_h = p_compute.observer_height_m.unwrap_or(10.0);
+                    let result_grid = raster::viewshed(&grid, obs_lng, obs_lat, obs_h);
+                    let visible = result_grid.data.iter().filter(|&&v| v == 1.0).count();
+                    let total_cells = grid.width.saturating_mul(grid.height);
+                    let visible_pct = if total_cells > 0 {
+                        ((visible as f64 / total_cells as f64) * 1000.0).round() / 10.0
+                    } else {
+                        0.0
+                    };
+                    let out = raster::grid_to_points(&result_grid, "visible", 20_000);
+                    let summary = serde_json::json!({
+                        "observer": [obs_lng, obs_lat],
+                        "observer_height_m": obs_h,
+                        "visible_cells": visible,
+                        "total_cells": total_cells,
+                        "visible_percent": visible_pct,
+                        "displayed_points": out.features.len()
+                    });
+                    (out, summary, "Viewshed".to_string())
+                }
+                ToolKind::Contours => {
+                    let interval = p_compute.contour_interval.unwrap_or(100.0);
+                    let (out, summary) =
+                        raster::generate_contours(&grid, interval).map_err(AppError::Analysis)?;
+                    (out, summary, format!("Contours ({interval}m)"))
+                }
+                _ => return Err(AppError::Analysis("unsupported raster tool".into())),
+            };
+
+            let output_geojson = serde_json::to_string(&out_fc)?;
+            Ok((out_fc, summary, layer_name, output_geojson))
+        })
+        .await??;
+
     let elapsed = started.elapsed().as_millis() as i64;
+    let run_id = Uuid::new_v4().to_string();
+    let structured_metrics = build_structured_metrics(&summary);
+
     let result = SpatialAnalysisResult {
         tool_name: kind.title().to_string(),
         layer_name,
-        output_geojson: serde_json::to_string(&out_fc)?,
+        output_geojson,
         feature_count: out_fc.features.len(),
         execution_time_ms: elapsed,
         summary_metrics: summary.clone(),
+        structured_metrics,
+        run_id: Some(run_id.clone()),
     };
+
     let _ = db
         .log_calculation(&CalculationHistory {
-            id: Uuid::new_v4().to_string(),
+            id: run_id,
             tab_id,
             tool_name: kind.key().to_string(),
-            parameters_json: serde_json::to_value(&p)
-                .unwrap_or(serde_json::Value::Null)
-                .to_string(),
+            parameters_json: p.compact_for_history().to_string(),
             result_summary_json: summary.to_string(),
             execution_time_ms: elapsed,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: now_rfc3339(),
         })
         .await;
+
     Ok(result)
 }
 
-/// Import a GeoTIFF into the raster store for Spatial Analyst tools.
+/// Import a GeoTIFF into the raster store on the blocking pool, with fixed
+/// `lat_center.to_radians().cos()` cell sizing and preserved `nodata`.
 pub async fn import_raster(
     db: &AppDb,
     name: Option<String>,
     tiff_bytes: &[u8],
 ) -> AppResult<RasterSummary> {
-    let grid = raster::parse_geotiff(tiff_bytes).map_err(AppError::Analysis)?;
-    let (cell_w, cell_h) = grid.cell_size();
-    let lat_center = (grid.bbox.1 + grid.bbox.3) / 2.0;
-    let cell_size_m = (cell_w * 111_320.0 * lat_center.cos().max(0.01)).max(cell_h * 110_540.0);
+    let owned = tiff_bytes.to_vec();
+    let grid = tokio::task::spawn_blocking(move || {
+        raster::parse_geotiff(&owned).map_err(AppError::Analysis)
+    })
+    .await??;
+
+    let (dx_m, dy_m) = grid.cell_meters_xy();
+    let cell_size_m = dx_m.max(dy_m);
+
     let summary = RasterSummary {
         id: Uuid::new_v4().to_string(),
-        name: name.unwrap_or_else(|| "DEM.tif".to_string()),
+        name: name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "DEM.tif".to_string()),
         width: grid.width,
         height: grid.height,
         cell_size_m: (cell_size_m * 100.0).round() / 100.0,
         bbox: vec![grid.bbox.0, grid.bbox.1, grid.bbox.2, grid.bbox.3],
-        created_at: Utc::now().to_rfc3339(),
+        nodata: grid.nodata.filter(|v| v.is_finite()),
+        created_at: now_rfc3339(),
     };
     db.save_raster(&summary, &grid.data).await?;
     Ok(summary)
 }
 
-fn parse_fc(raw: &str) -> AppResult<FeatureCollection> {
+pub fn parse_fc(raw: &str) -> AppResult<FeatureCollection> {
     match raw.parse::<GeoJson>() {
-        Ok(GeoJson::FeatureCollection(fc)) => Ok(fc),
+        Ok(GeoJson::FeatureCollection(fc)) => {
+            crate::gis::validate::validate_feature_collection(&fc).map_err(AppError::Parse)?;
+            Ok(fc)
+        }
         Ok(_) => parse_geojson_str(raw)
             .map(|p| p.feature_collection)
             .map_err(|e| AppError::Parse(format!("invalid GeoJSON: {e}"))),
@@ -554,150 +623,242 @@ fn parse_fc(raw: &str) -> AppResult<FeatureCollection> {
     }
 }
 
-async fn compute(
+fn compute_sync(
     kind: ToolKind,
     fc: &FeatureCollection,
     filter_fc: Option<FeatureCollection>,
     destinations: Option<FeatureCollection>,
     p: &ToolParams,
-) -> AppResult<(FeatureCollection, serde_json::Value)> {
-    let run = || -> Result<_, String> {
-        match kind {
-            ToolKind::Buffer => {
-                let distance = p.distance_meters.unwrap_or(50_000.0);
-                let steps = p.steps.unwrap_or(16);
-                calculate_buffer(fc, distance, steps)
+) -> AppResult<(FeatureCollection, JsonValue)> {
+    let res = match kind {
+        ToolKind::Buffer => {
+            let distance = p.distance_meters.unwrap_or(50_000.0);
+            let steps = p.steps.unwrap_or(24);
+            calculate_buffer(fc, distance, steps)
+        }
+        ToolKind::ConvexHull => calculate_convex_hull(fc, p.per_feature),
+        ToolKind::Centroid => calculate_centroids(fc),
+        ToolKind::BoundingBox => calculate_bounding_boxes(fc, p.per_feature),
+        ToolKind::Simplify => simplify_geometries(fc, p.tolerance_deg.unwrap_or(0.05)),
+        ToolKind::Metrics => calculate_metrics(fc),
+        ToolKind::SpatialQuery => execute_spatial_query(
+            fc,
+            filter_fc.as_ref(),
+            p.spatial_relation.as_deref().unwrap_or("intersects"),
+            p.attribute_field.as_deref(),
+            p.attribute_op.as_deref(),
+            p.attribute_val.as_deref(),
+        ),
+        ToolKind::SpatialBinning => calculate_spatial_binning(
+            fc,
+            p.grid_type.as_deref().unwrap_or("hexbin"),
+            p.cell_size_km.unwrap_or(100.0),
+        ),
+        ToolKind::DistanceMatrix => calculate_nearest_neighbors(fc, filter_fc.as_ref()),
+        ToolKind::RandomPoints => {
+            generate_random_points(fc, p.count.unwrap_or(100), p.restrict_to_polygons)
+        }
+        ToolKind::Overlay => {
+            let mask = filter_fc
+                .as_ref()
+                .ok_or_else(|| AppError::Parse("overlay requires a boundary dataset".into()))?;
+            let op = p.operation.as_deref().unwrap_or("intersection");
+            if op == "clip" {
+                crate::gis::overlay::run_clip(fc, mask)
+            } else {
+                crate::gis::overlay::run_overlay(fc, mask, op)
             }
-            ToolKind::ConvexHull => calculate_convex_hull(fc, p.per_feature),
-            ToolKind::Centroid => calculate_centroids(fc),
-            ToolKind::BoundingBox => calculate_bounding_boxes(fc, p.per_feature),
-            ToolKind::Simplify => simplify_geometries(fc, p.tolerance_deg.unwrap_or(0.05)),
-            ToolKind::Metrics => calculate_metrics(fc),
-            ToolKind::SpatialQuery => execute_spatial_query(
-                fc,
-                filter_fc.as_ref(),
-                p.spatial_relation.as_deref().unwrap_or("intersects"),
-                p.attribute_field.as_deref(),
-                p.attribute_op.as_deref(),
-                p.attribute_val.as_deref(),
-            ),
-            ToolKind::SpatialBinning => calculate_spatial_binning(
-                fc,
-                p.grid_type.as_deref().unwrap_or("hexbin"),
-                p.cell_size_km.unwrap_or(100.0),
-            ),
-            ToolKind::DistanceMatrix => calculate_nearest_neighbors(fc, filter_fc.as_ref()),
-            ToolKind::RandomPoints => {
-                generate_random_points(fc, p.count.unwrap_or(100), p.restrict_to_polygons)
-            }
-            ToolKind::Overlay => {
-                let mask = filter_fc
-                    .as_ref()
-                    .ok_or_else(|| "overlay requires a boundary dataset".to_string())?;
-                let op = p.operation.as_deref().unwrap_or("intersection");
-                if op == "clip" {
-                    crate::gis::overlay::run_clip(fc, mask)
+        }
+        ToolKind::Dissolve => crate::gis::overlay::run_dissolve(fc, p.group_field.as_deref()),
+        ToolKind::SpatialJoin => {
+            let target = filter_fc
+                .as_ref()
+                .ok_or_else(|| AppError::Parse("spatial join requires a target dataset".into()))?;
+            crate::gis::spatial_join::run_spatial_join(fc, target)
+        }
+        ToolKind::MeanCenter => spatial_statistics::mean_center(fc),
+        ToolKind::MedianCenter => spatial_statistics::median_center(fc),
+        ToolKind::DirectionalMean => spatial_statistics::linear_directional_mean(fc),
+        ToolKind::MoransI => spatial_statistics::morans_i(
+            fc,
+            p.attribute_field
+                .as_deref()
+                .ok_or_else(|| AppError::Parse("a numeric attribute field is required".into()))?,
+        ),
+        ToolKind::GetisOrd => spatial_statistics::getis_ord_gi(
+            fc,
+            p.attribute_field
+                .as_deref()
+                .ok_or_else(|| AppError::Parse("a numeric attribute field is required".into()))?,
+            p.band_meters,
+        ),
+        ToolKind::OlsRegression => spatial_statistics::ols_regression(
+            fc,
+            p.attribute_field
+                .as_deref()
+                .ok_or_else(|| AppError::Parse("a dependent field is required".into()))?,
+            &p.explanatory_csv
+                .as_deref()
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect::<Vec<_>>(),
+        ),
+        ToolKind::Idw => geostatistics::inverse_distance_weighting(
+            fc,
+            p.attribute_field
+                .as_deref()
+                .ok_or_else(|| AppError::Parse("a value field is required".into()))?,
+            p.idw_power.unwrap_or(2.0),
+            p.cell_size_km.unwrap_or(50.0),
+            p.max_neighbors.unwrap_or(12),
+        ),
+        ToolKind::Kriging => geostatistics::ordinary_kriging(
+            fc,
+            p.attribute_field
+                .as_deref()
+                .ok_or_else(|| AppError::Parse("a value field is required".into()))?,
+            p.variogram_model.as_deref(),
+            p.cell_size_km.unwrap_or(50.0),
+            p.max_neighbors.unwrap_or(12),
+        ),
+        ToolKind::ShortestPath => network::shortest_path(
+            fc,
+            p.start_lng
+                .ok_or_else(|| AppError::Parse("start_lng is required".into()))?,
+            p.start_lat
+                .ok_or_else(|| AppError::Parse("start_lat is required".into()))?,
+            p.end_lng
+                .ok_or_else(|| AppError::Parse("end_lng is required".into()))?,
+            p.end_lat
+                .ok_or_else(|| AppError::Parse("end_lat is required".into()))?,
+            p.algorithm.as_deref().unwrap_or("dijkstra"),
+        ),
+        ToolKind::ServiceArea => network::service_area(
+            fc,
+            p.start_lng
+                .ok_or_else(|| AppError::Parse("start_lng is required".into()))?,
+            p.start_lat
+                .ok_or_else(|| AppError::Parse("start_lat is required".into()))?,
+            p.max_distance_m.unwrap_or(10_000.0),
+        ),
+        ToolKind::OdMatrix => {
+            let origins =
+                filter_fc.ok_or_else(|| AppError::Parse("an origins layer is required".into()))?;
+            let dest = destinations
+                .ok_or_else(|| AppError::Parse("a destinations layer is required".into()))?;
+            network::od_cost_matrix(fc, &origins, &dest)
+        }
+        ToolKind::TopologyCheck => topology::validate_topology(
+            fc,
+            p.operation.as_deref().unwrap_or("must_not_overlap"),
+            filter_fc.as_ref(),
+        ),
+        ToolKind::JoinCsv => table_join::join_csv(
+            fc,
+            p.key_field
+                .as_deref()
+                .ok_or_else(|| AppError::Parse("key_field is required".into()))?,
+            p.csv_text
+                .as_deref()
+                .ok_or_else(|| AppError::Parse("csv_text is required".into()))?,
+            p.csv_key
+                .as_deref()
+                .unwrap_or(p.key_field.as_deref().unwrap_or("id")),
+        ),
+        _ => Err("unsupported vector tool".into()),
+    };
+    res.map_err(AppError::Analysis)
+}
+
+/// Convert summary JSON into clean structured KPI cards for the frontend.
+pub fn build_structured_metrics(summary: &JsonValue) -> Vec<StructuredMetric> {
+    let Some(obj) = summary.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, val) in obj {
+        if val.is_null() || val.is_object() || val.is_array() {
+            continue;
+        }
+        let unit = infer_metric_unit(key);
+        let label = humanize_metric_key(key);
+        let formatted_value = match val {
+            JsonValue::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    i.to_string()
+                } else if let Some(f) = n.as_f64() {
+                    if (f - f.round()).abs() < 1e-6 {
+                        format!("{:.0}", f)
+                    } else if f.abs() >= 100.0 {
+                        format!("{:.2}", f)
+                    } else {
+                        format!("{:.3}", f)
+                    }
                 } else {
-                    crate::gis::overlay::run_overlay(fc, mask, op)
+                    n.to_string()
                 }
             }
-            ToolKind::Dissolve => crate::gis::overlay::run_dissolve(fc, p.group_field.as_deref()),
-            ToolKind::SpatialJoin => {
-                let target = filter_fc
-                    .as_ref()
-                    .ok_or_else(|| "spatial join requires a target dataset".to_string())?;
-                crate::gis::spatial_join::run_spatial_join(fc, target)
+            JsonValue::Bool(b) => if *b { "Yes" } else { "No" }.to_string(),
+            JsonValue::String(s) => s.clone(),
+            _ => continue,
+        };
+        out.push(StructuredMetric {
+            key: key.clone(),
+            label,
+            formatted_value,
+            raw_value: val.clone(),
+            unit: unit.map(String::from),
+        });
+    }
+    out
+}
+
+fn infer_metric_unit(key: &str) -> Option<&'static str> {
+    if key.ends_with("_sqkm") {
+        Some("km²")
+    } else if key.ends_with("_sqm") || key.ends_with("_m2") {
+        Some("m²")
+    } else if key.ends_with("_km") {
+        Some("km")
+    } else if key.ends_with("_meters") || key.ends_with("_m") {
+        Some("m")
+    } else if key.ends_with("_deg") {
+        Some("°")
+    } else if key.ends_with("_rad") {
+        Some("rad")
+    } else if key.ends_with("_percent") {
+        Some("%")
+    } else if key.contains("_min_") {
+        Some("min")
+    } else {
+        None
+    }
+}
+
+fn humanize_metric_key(key: &str) -> String {
+    key.split('_')
+        .filter(|s| !s.is_empty())
+        .map(|w| match w {
+            "sqkm" => "Area (km²)".to_string(),
+            "sqm" => "Area (m²)".to_string(),
+            "km" => "km".to_string(),
+            "deg" => "°".to_string(),
+            "idw" => "IDW".to_string(),
+            "ols" => "OLS".to_string(),
+            "aic" => "AIC".to_string(),
+            _ => {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
             }
-            // --- Spatial Statistics ---
-            ToolKind::MeanCenter => spatial_statistics::mean_center(fc),
-            ToolKind::MedianCenter => spatial_statistics::median_center(fc),
-            ToolKind::DirectionalMean => spatial_statistics::linear_directional_mean(fc),
-            ToolKind::MoransI => spatial_statistics::morans_i(
-                fc,
-                p.attribute_field
-                    .as_deref()
-                    .ok_or("a numeric attribute field is required")?,
-            ),
-            ToolKind::GetisOrd => spatial_statistics::getis_ord_gi(
-                fc,
-                p.attribute_field
-                    .as_deref()
-                    .ok_or("a numeric attribute field is required")?,
-                p.band_meters,
-            ),
-            ToolKind::OlsRegression => spatial_statistics::ols_regression(
-                fc,
-                p.attribute_field
-                    .as_deref()
-                    .ok_or("a dependent field is required")?,
-                &p.explanatory_csv
-                    .as_deref()
-                    .unwrap_or_default()
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect::<Vec<_>>(),
-            ),
-            // --- Geostatistics ---
-            ToolKind::Idw => geostatistics::inverse_distance_weighting(
-                fc,
-                p.attribute_field
-                    .as_deref()
-                    .ok_or("a value field is required")?,
-                p.idw_power.unwrap_or(2.0),
-                p.cell_size_km.unwrap_or(50.0),
-                p.max_neighbors.unwrap_or(12),
-            ),
-            ToolKind::Kriging => geostatistics::ordinary_kriging(
-                fc,
-                p.attribute_field
-                    .as_deref()
-                    .ok_or("a value field is required")?,
-                p.variogram_model.as_deref(),
-                p.cell_size_km.unwrap_or(50.0),
-                p.max_neighbors.unwrap_or(12),
-            ),
-            // --- Network ---
-            ToolKind::ShortestPath => network::shortest_path(
-                fc,
-                p.start_lng.ok_or("start_lng is required")?,
-                p.start_lat.ok_or("start_lat is required")?,
-                p.end_lng.ok_or("end_lng is required")?,
-                p.end_lat.ok_or("end_lat is required")?,
-                p.algorithm.as_deref().unwrap_or("dijkstra"),
-            ),
-            ToolKind::ServiceArea => network::service_area(
-                fc,
-                p.start_lng.ok_or("start_lng is required")?,
-                p.start_lat.ok_or("start_lat is required")?,
-                p.max_distance_m.unwrap_or(10_000.0),
-            ),
-            ToolKind::OdMatrix => {
-                let origins =
-                    filter_fc.ok_or_else(|| "an origins layer is required".to_string())?;
-                let dest =
-                    destinations.ok_or_else(|| "a destinations layer is required".to_string())?;
-                network::od_cost_matrix(fc, &origins, &dest)
-            }
-            // --- Topology & joins ---
-            ToolKind::TopologyCheck => topology::validate_topology(
-                fc,
-                p.operation.as_deref().unwrap_or("must_not_overlap"),
-                filter_fc.as_ref(),
-            ),
-            ToolKind::JoinCsv => table_join::join_csv(
-                fc,
-                p.key_field.as_deref().ok_or("key_field is required")?,
-                p.csv_text.as_deref().ok_or("csv_text is required")?,
-                p.csv_key
-                    .as_deref()
-                    .unwrap_or(p.key_field.as_deref().unwrap_or("id")),
-            ),
-            _ => Err("unsupported tool".into()),
-        }
-    };
-    run().map_err(AppError::Analysis)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn layer_name_for(kind: ToolKind, p: &ToolParams, count: usize) -> String {
@@ -756,11 +917,6 @@ fn layer_name_for(kind: ToolKind, p: &ToolParams, count: usize) -> String {
         ToolKind::OdMatrix => "OD Cost Matrix Links".into(),
         ToolKind::TopologyCheck => "Topology Violations".into(),
         ToolKind::JoinCsv => "CSV-Joined Layer".into(),
-        ToolKind::Slope => "Slope Surface".into(),
-        ToolKind::Hillshade => "Hillshade Surface".into(),
-        ToolKind::RasterCalculator => "Map Algebra Result".into(),
-        ToolKind::D8Flow => "D8 Flow Grid".into(),
-        ToolKind::ZonalStats => "Zonal Statistics".into(),
-        ToolKind::Viewshed => "Viewshed".into(),
+        _ => kind.title().to_string(),
     }
 }

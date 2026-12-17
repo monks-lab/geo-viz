@@ -1,5 +1,8 @@
+use crate::gis::validate::{coords_bbox, extract_valid_coords, rings_to_geo_polygon, IndexedBox};
+use geo::{BoundingRect, Contains, Point as GeoPoint, Polygon as GeoPoly};
 use geojson::{Feature, FeatureCollection, Geometry, Value as GeoValue};
 use rand::Rng;
+use rstar::{RTree, AABB};
 use serde_json::Map;
 
 pub fn generate_random_points(
@@ -7,18 +10,24 @@ pub fn generate_random_points(
     count: usize,
     restrict_to_polygons: bool,
 ) -> Result<(FeatureCollection, serde_json::Value), String> {
-    let count = count.clamp(1, 10000);
+    let count = count.clamp(1, 10_000);
     let mut all_coords = Vec::new();
-    let mut polygons = Vec::new();
+    let mut polygons: Vec<GeoPoly<f64>> = Vec::new();
 
     for f in &fc.features {
         if let Some(ref geom) = f.geometry {
-            super::convex_hull::extract_coords_from_geom(geom, &mut all_coords);
+            extract_valid_coords(geom, &mut all_coords);
             match &geom.value {
-                GeoValue::Polygon(rings) => polygons.push(rings.clone()),
+                GeoValue::Polygon(rings) => {
+                    if let Some(p) = rings_to_geo_polygon(rings) {
+                        polygons.push(p);
+                    }
+                }
                 GeoValue::MultiPolygon(polys) => {
-                    for p in polys {
-                        polygons.push(p.clone());
+                    for rings in polys {
+                        if let Some(p) = rings_to_geo_polygon(rings) {
+                            polygons.push(p);
+                        }
                     }
                 }
                 _ => {}
@@ -26,49 +35,49 @@ pub fn generate_random_points(
         }
     }
 
-    if all_coords.is_empty() {
-        return Err("Cannot determine bounds from empty dataset".to_string());
-    }
+    let [min_x, min_y, max_x, max_y] =
+        coords_bbox(&all_coords).ok_or("Cannot determine finite bounds from dataset")?;
 
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
+    // Index polygons by bounding box for fast point-in-polygon rejection sampling.
+    let poly_tree: RTree<IndexedBox> = RTree::bulk_load(
+        polygons
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let r = p.bounding_rect()?;
+                Some(IndexedBox::from_corners(
+                    [r.min().x, r.min().y],
+                    [r.max().x, r.max().y],
+                    i,
+                ))
+            })
+            .collect(),
+    );
 
-    for c in &all_coords {
-        if c[0] < min_x {
-            min_x = c[0];
-        }
-        if c[1] < min_y {
-            min_y = c[1];
-        }
-        if c[0] > max_x {
-            max_x = c[0];
-        }
-        if c[1] > max_y {
-            max_y = c[1];
-        }
-    }
-
-    let mut rng = rand::thread_rng();
-    let mut generated_features = Vec::new();
-    let max_attempts = count * 50;
-    let mut attempts = 0;
+    let mut rng = rand::rng();
+    let mut generated_features = Vec::with_capacity(count);
+    let max_attempts = count.saturating_mul(50);
+    let mut attempts = 0usize;
 
     while generated_features.len() < count && attempts < max_attempts {
         attempts += 1;
-        let rx = rng.gen_range(min_x..=max_x);
-        let ry = rng.gen_range(min_y..=max_y);
-        let pt = vec![rx, ry];
+        let rx = if (max_x - min_x).abs() < f64::EPSILON {
+            min_x
+        } else {
+            rng.random_range(min_x..=max_x)
+        };
+        let ry = if (max_y - min_y).abs() < f64::EPSILON {
+            min_y
+        } else {
+            rng.random_range(min_y..=max_y)
+        };
 
         if restrict_to_polygons && !polygons.is_empty() {
-            let mut inside = false;
-            for poly in &polygons {
-                if super::spatial_query::point_in_polygon(&pt, poly) {
-                    inside = true;
-                    break;
-                }
-            }
+            let pt = GeoPoint::new(rx, ry);
+            let env = AABB::from_point([rx, ry]);
+            let inside = poly_tree
+                .locate_in_envelope_intersecting(env)
+                .any(|entry| polygons[entry.index].contains(&pt));
             if !inside {
                 continue;
             }
@@ -81,13 +90,13 @@ pub fn generate_random_points(
         );
         props.insert(
             "lng".to_string(),
-            serde_json::json!((rx * 100000.0).round() / 100000.0),
+            serde_json::json!((rx * 100_000.0).round() / 100_000.0),
         );
         props.insert(
             "lat".to_string(),
-            serde_json::json!((ry * 100000.0).round() / 100000.0),
+            serde_json::json!((ry * 100_000.0).round() / 100_000.0),
         );
-        let weight: f64 = rng.gen_range(10.0..100.0);
+        let weight: f64 = rng.random_range(10.0..100.0);
         props.insert(
             "sample_weight".to_string(),
             serde_json::json!((weight * 10.0).round() / 10.0),
@@ -95,7 +104,7 @@ pub fn generate_random_points(
 
         generated_features.push(Feature {
             bbox: None,
-            geometry: Some(Geometry::new(GeoValue::Point(pt))),
+            geometry: Some(Geometry::new(GeoValue::Point(vec![rx, ry]))),
             id: None,
             properties: Some(props),
             foreign_members: None,

@@ -1,52 +1,40 @@
-//! Topology rules engine: data-integrity validation with actionable
-//! violations (ArcGIS topology parity, simplified to pairwise checks).
+//! Topology rules engine accelerated by R-tree spatial indexing and true
+//! WGS84 geodesic overlap areas.
 //!
 //! Rules:
-//! - `must_not_overlap` (polygon): intersection area > 0 flags a violation.
-//! - `must_not_have_dangles` (line): endpoints not shared with any other
-//!   endpoint are flagged (trim/extend candidates).
-//! - `must_be_covered_by` (point/line in polygons): features whose
-//!   representative vertices fall outside every polygon are flagged.
+//! - `must_not_overlap` (polygon): geodesic intersection area > 1 m² flags a violation.
+//! - `must_not_have_dangles` (line): free endpoints not shared with any other endpoint.
+//! - `must_be_covered_by` (point/line/polygon): ALL vertices / entire geometry
+//!   must be covered by the union of covering polygons (`.all()`, fixing v3's `.any()`).
 
+use crate::gis::overlay::cascaded_union;
+use crate::gis::validate::{
+    coord_xy, extract_valid_coords_value, geo_multipolygon_to_value, rings_to_geo_polygon,
+    IndexedBox,
+};
 use geo::{
-    BooleanOps, Contains, Coord, LineString as GeoLine, Point as GeoPoint, Polygon as GeoPolygon,
+    BooleanOps, BoundingRect, GeodesicArea, Intersects, MultiPolygon as GeoMultiPoly,
+    Point as GeoPoint, Polygon as GeoPolygon,
 };
 use geojson::{Feature, FeatureCollection, Value as GeoValue};
+use rstar::{RTree, AABB};
 use serde_json::{json, Map, Value as JsonValue};
-
-fn to_geo_polygon(rings: &[Vec<Vec<f64>>]) -> GeoPolygon<f64> {
-    let outer = rings
-        .first()
-        .map(|r| {
-            GeoLine::from(
-                r.iter()
-                    .map(|c| Coord { x: c[0], y: c[1] })
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .unwrap_or_else(|| GeoLine::from(Vec::<Coord<f64>>::new()));
-    let interiors: Vec<GeoLine<f64>> = rings[1..]
-        .iter()
-        .map(|r| {
-            GeoLine::from(
-                r.iter()
-                    .map(|c| Coord { x: c[0], y: c[1] })
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    GeoPolygon::new(outer, interiors)
-}
 
 fn polygons_of(fc: &FeatureCollection) -> Vec<(usize, GeoPolygon<f64>)> {
     let mut out = Vec::new();
     for (idx, f) in fc.features.iter().enumerate() {
         let Some(g) = &f.geometry else { continue };
         match &g.value {
-            GeoValue::Polygon(rings) => out.push((idx, to_geo_polygon(rings))),
+            GeoValue::Polygon(rings) => {
+                if let Some(p) = rings_to_geo_polygon(rings) {
+                    out.push((idx, p));
+                }
+            }
             GeoValue::MultiPolygon(polys) => {
                 for rings in polys {
-                    out.push((idx, to_geo_polygon(rings)));
+                    if let Some(p) = rings_to_geo_polygon(rings) {
+                        out.push((idx, p));
+                    }
                 }
             }
             _ => {}
@@ -88,14 +76,14 @@ fn violation(
     }
 }
 
-/// Validate a collection against a rule; `cover_fc` is the covering layer
-/// for `must_be_covered_by`. Returns violation features + a summary.
+/// Validate a collection against a topology rule; `cover_fc` is the covering
+/// layer for `must_be_covered_by`.
 pub fn validate_topology(
     fc: &FeatureCollection,
     rule: &str,
     cover_fc: Option<&FeatureCollection>,
 ) -> Result<(FeatureCollection, JsonValue), String> {
-    match rule {
+    match rule.trim().to_ascii_lowercase().as_str() {
         "must_not_overlap" => check_overlaps(fc),
         "must_not_have_dangles" => check_dangles(fc),
         "must_be_covered_by" => {
@@ -111,27 +99,62 @@ fn check_overlaps(fc: &FeatureCollection) -> Result<(FeatureCollection, JsonValu
     if polys.len() < 2 {
         return Err("must_not_overlap needs at least two polygons".into());
     }
+
+    // Spatial index over polygon bounding boxes -> O(N log N) candidate pairs.
+    let tree: RTree<IndexedBox> = RTree::bulk_load(
+        polys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, p))| {
+                let r = p.bounding_rect()?;
+                Some(IndexedBox::from_corners(
+                    [r.min().x, r.min().y],
+                    [r.max().x, r.max().y],
+                    i,
+                ))
+            })
+            .collect(),
+    );
+
     let mut violations = Vec::new();
-    for i in 0..polys.len() {
-        for j in (i + 1)..polys.len() {
-            let intersection = polys[i].1.intersection(&polys[j].1);
-            let area_m2: f64 = intersection
-                .iter()
-                .map(|p| ring_area_deg2(p.exterior()) * 111_320.0 * 111_320.0)
-                .sum();
+    for (i, (feat_i, poly_i)) in polys.iter().enumerate() {
+        let Some(rect) = poly_i.bounding_rect() else {
+            continue;
+        };
+        let env = AABB::from_corners([rect.min().x, rect.min().y], [rect.max().x, rect.max().y]);
+        for cand in tree.locate_in_envelope_intersecting(env) {
+            let j = cand.index;
+            if j <= i {
+                continue;
+            }
+            let (feat_j, poly_j) = &polys[j];
+            let intersection = poly_i.intersection(poly_j);
+            if intersection.0.is_empty() {
+                continue;
+            }
+            // True WGS84 geodesic overlap area accounting for cos(lat) and interior holes.
+            let area_m2 = intersection.geodesic_area_unsigned();
             if area_m2 > 1.0 {
+                let geom = if intersection.0.len() == 1 {
+                    GeoValue::Polygon(crate::gis::validate::geo_polygon_to_rings(
+                        &intersection.0[0],
+                    ))
+                } else {
+                    geo_multipolygon_to_value(&intersection)
+                };
                 violations.push(violation(
                     "must_not_overlap",
-                    polys[i].0,
+                    *feat_i,
                     json!({
-                        "with_feature_index": polys[j].0,
+                        "with_feature_index": *feat_j,
                         "overlap_area_m2": (area_m2 * 100.0).round() / 100.0
                     }),
-                    rings_of(&intersection).into_iter().next(),
+                    Some(geom),
                 ));
             }
         }
     }
+
     let count = violations.len();
     Ok((
         FeatureCollection {
@@ -139,42 +162,13 @@ fn check_overlaps(fc: &FeatureCollection) -> Result<(FeatureCollection, JsonValu
             features: violations,
             foreign_members: None,
         },
-        json!({ "rule": "must_not_overlap", "polygons_checked": polys.len(), "violations": count, "valid": count == 0 }),
+        json!({
+            "rule": "must_not_overlap",
+            "polygons_checked": polys.len(),
+            "violations": count,
+            "valid": count == 0
+        }),
     ))
-}
-
-/// Convert a geo MultiPolygon to GeoJSON polygon rings.
-fn rings_of(mp: &geo::MultiPolygon<f64>) -> Vec<geojson::Value> {
-    mp.iter()
-        .map(|p| {
-            let mut rings = vec![p
-                .exterior()
-                .0
-                .iter()
-                .map(|c| vec![c.x, c.y])
-                .collect::<Vec<_>>()];
-            for inner in p.interiors() {
-                rings.push(inner.0.iter().map(|c| vec![c.x, c.y]).collect());
-            }
-            GeoValue::Polygon(rings)
-        })
-        .collect()
-}
-
-/// Shoelace area in square degrees (absolute).
-fn ring_area_deg2(ring: &GeoLine<f64>) -> f64 {
-    let pts: Vec<Coord<f64>> = ring.0.clone();
-    let n = pts.len();
-    if n < 3 {
-        return 0.0;
-    }
-    let mut sum = 0.0;
-    for i in 0..n {
-        let a = &pts[i];
-        let b = &pts[(i + 1) % n];
-        sum += a.x * b.y - b.x * a.y;
-    }
-    (sum / 2.0).abs()
 }
 
 fn check_dangles(fc: &FeatureCollection) -> Result<(FeatureCollection, JsonValue), String> {
@@ -183,6 +177,7 @@ fn check_dangles(fc: &FeatureCollection) -> Result<(FeatureCollection, JsonValue
     let mut endpoint_counts: std::collections::HashMap<EndpointKey, usize> =
         std::collections::HashMap::new();
     let mut endpoints: Vec<EndpointRecord> = Vec::new();
+
     for (idx, f) in fc.features.iter().enumerate() {
         let Some(g) = &f.geometry else { continue };
         let lines: Vec<&Vec<Vec<f64>>> = match &g.value {
@@ -194,10 +189,13 @@ fn check_dangles(fc: &FeatureCollection) -> Result<(FeatureCollection, JsonValue
             if ls.len() < 2 {
                 continue;
             }
-            for end in [ls.first().unwrap(), ls.last().unwrap()] {
-                let key = ((end[0] * 1e7).round() as i64, (end[1] * 1e7).round() as i64);
+            for end in [ls.first(), ls.last()].into_iter().flatten() {
+                let Some((lng, lat)) = coord_xy(end) else {
+                    continue;
+                };
+                let key = ((lng * 1e7).round() as i64, (lat * 1e7).round() as i64);
                 *endpoint_counts.entry(key).or_insert(0) += 1;
-                endpoints.push((key, (end[0], end[1]), idx));
+                endpoints.push((key, (lng, lat), idx));
             }
         }
     }
@@ -206,9 +204,8 @@ fn check_dangles(fc: &FeatureCollection) -> Result<(FeatureCollection, JsonValue
     }
 
     let mut violations = Vec::new();
-    let mut reported: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    for (i, (key, (lng, lat), idx)) in endpoints.iter().enumerate() {
-        if endpoint_counts[key] > 1 || !reported.insert(i) {
+    for (key, (lng, lat), idx) in &endpoints {
+        if endpoint_counts[key] > 1 {
             continue;
         }
         violations.push(violation(
@@ -225,7 +222,12 @@ fn check_dangles(fc: &FeatureCollection) -> Result<(FeatureCollection, JsonValue
             features: violations,
             foreign_members: None,
         },
-        json!({ "rule": "must_not_have_dangles", "endpoints_checked": endpoints.len(), "violations": count, "valid": count == 0 }),
+        json!({
+            "rule": "must_not_have_dangles",
+            "endpoints_checked": endpoints.len(),
+            "violations": count,
+            "valid": count == 0
+        }),
     ))
 }
 
@@ -233,37 +235,72 @@ fn check_covered_by(
     fc: &FeatureCollection,
     cover: &FeatureCollection,
 ) -> Result<(FeatureCollection, JsonValue), String> {
-    let cover_polys = polygons_of(cover);
+    let cover_polys: Vec<GeoPolygon<f64>> =
+        polygons_of(cover).into_iter().map(|(_, p)| p).collect();
     if cover_polys.is_empty() {
         return Err("covering layer contains no polygon geometry".into());
     }
+    // Union all covering polygons so features spanning two adjacent cover tiles pass cleanly.
+    let cover_union: GeoMultiPoly<f64> = cascaded_union(cover_polys);
+
     let mut violations = Vec::new();
     for (idx, f) in fc.features.iter().enumerate() {
         let Some(g) = &f.geometry else { continue };
-        let mut pts: Vec<Vec<f64>> = Vec::new();
-        crate::gis::spatial_statistics::collect_points_pub(&g.value, &mut pts);
-        if pts.is_empty() {
-            continue;
-        }
-        // Representative points: first vertex, midpoint, last vertex.
-        let probes = [
-            pts[0].clone(),
-            pts[pts.len() / 2].clone(),
-            pts[pts.len() - 1].clone(),
-        ];
-        let covered = probes.iter().any(|p| {
-            let point = GeoPoint::new(p[0], p[1]);
-            cover_polys.iter().any(|(_, poly)| poly.contains(&point))
-        });
-        if !covered {
-            violations.push(violation(
-                "must_be_covered_by",
-                idx,
-                json!({ "representative_point": probes[0] }),
-                Some(GeoValue::Point(probes[0].clone())),
-            ));
+
+        match &g.value {
+            GeoValue::Polygon(rings) => {
+                if let Some(poly) = rings_to_geo_polygon(rings) {
+                    let uncovered = GeoMultiPoly::new(vec![poly]).difference(&cover_union);
+                    if uncovered.geodesic_area_unsigned() > 1.0 {
+                        let geom = geo_multipolygon_to_value(&uncovered);
+                        violations.push(violation(
+                            "must_be_covered_by",
+                            idx,
+                            json!({ "uncovered_area_m2": (uncovered.geodesic_area_unsigned() * 100.0).round() / 100.0 }),
+                            Some(geom),
+                        ));
+                    }
+                }
+            }
+            GeoValue::MultiPolygon(polys) => {
+                let geo_polys: Vec<GeoPolygon<f64>> = polys
+                    .iter()
+                    .filter_map(|r| rings_to_geo_polygon(r))
+                    .collect();
+                if !geo_polys.is_empty() {
+                    let uncovered = GeoMultiPoly::new(geo_polys).difference(&cover_union);
+                    if uncovered.geodesic_area_unsigned() > 1.0 {
+                        violations.push(violation(
+                            "must_be_covered_by",
+                            idx,
+                            json!({ "uncovered_area_m2": (uncovered.geodesic_area_unsigned() * 100.0).round() / 100.0 }),
+                            Some(geo_multipolygon_to_value(&uncovered)),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                let mut pts: Vec<(f64, f64)> = Vec::new();
+                extract_valid_coords_value(&g.value, &mut pts);
+                if pts.is_empty() {
+                    continue;
+                }
+                // ALL vertices must be covered (fixes v3's inverted `.any()` bug).
+                let first_uncovered = pts
+                    .iter()
+                    .find(|&&(x, y)| !cover_union.intersects(&GeoPoint::new(x, y)));
+                if let Some(&(ux, uy)) = first_uncovered {
+                    violations.push(violation(
+                        "must_be_covered_by",
+                        idx,
+                        json!({ "uncovered_point": [ux, uy] }),
+                        Some(GeoValue::Point(vec![ux, uy])),
+                    ));
+                }
+            }
         }
     }
+
     let count = violations.len();
     Ok((
         FeatureCollection {
@@ -271,7 +308,12 @@ fn check_covered_by(
             features: violations,
             foreign_members: None,
         },
-        json!({ "rule": "must_be_covered_by", "features_checked": fc.features.len(), "violations": count, "valid": count == 0 }),
+        json!({
+            "rule": "must_be_covered_by",
+            "features_checked": fc.features.len(),
+            "violations": count,
+            "valid": count == 0
+        }),
     ))
 }
 
@@ -345,13 +387,11 @@ mod tests {
 
     #[test]
     fn test_dangle_detection() {
-        // Two connected segments share (1,0); the third dangles at (3,3).
         let l1 = GeoValue::LineString(vec![vec![0.0, 0.0], vec![1.0, 0.0]]);
         let l2 = GeoValue::LineString(vec![vec![1.0, 0.0], vec![2.0, 0.0]]);
         let l3 = GeoValue::LineString(vec![vec![2.0, 0.0], vec![3.0, 3.0]]);
         let (out, summary) =
             validate_topology(&fc_from(vec![l1, l2, l3]), "must_not_have_dangles", None).unwrap();
-        // Both free ends dangle: (0,0) on feature 0 and (3,3) on feature 2.
         assert_eq!(summary["violations"], 2);
         assert_eq!(
             out.features[1].properties.as_ref().unwrap()["feature_index"],
@@ -360,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn test_covered_by() {
+    fn test_covered_by_flags_partial_outside() {
         let cover = GeoValue::Polygon(vec![vec![
             vec![0.0, 0.0],
             vec![4.0, 0.0],
@@ -370,17 +410,21 @@ mod tests {
         ]]);
         let inside = GeoValue::Point(vec![1.0, 1.0]);
         let outside = GeoValue::Point(vec![9.0, 9.0]);
+        let partial_line = GeoValue::LineString(vec![vec![1.0, 1.0], vec![10.0, 1.0]]);
         let (out, summary) = validate_topology(
-            &fc_from(vec![inside, outside]),
+            &fc_from(vec![inside, outside, partial_line]),
             "must_be_covered_by",
             Some(&fc_from(vec![cover])),
         )
         .unwrap();
-        assert_eq!(summary["violations"], 1);
+        assert_eq!(summary["violations"], 2);
         assert_eq!(
             out.features[0].properties.as_ref().unwrap()["feature_index"],
             1
         );
-        assert!(out.features[0].properties.as_ref().unwrap()["suggested_fix"].is_string());
+        assert_eq!(
+            out.features[1].properties.as_ref().unwrap()["feature_index"],
+            2
+        );
     }
 }

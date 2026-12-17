@@ -1,5 +1,9 @@
+use crate::gis::validate::{
+    extract_valid_coords, validate_feature_collection, validate_payload_size,
+    MAX_IMPORT_PAYLOAD_BYTES,
+};
 use crate::models::FieldSchema;
-use geojson::{Feature, FeatureCollection, GeoJson, Geometry, Value as GeoValue};
+use geojson::{Feature, FeatureCollection, GeoJson, Value as GeoValue};
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
 
@@ -11,10 +15,18 @@ pub struct ParsedGeoData {
     pub feature_collection: FeatureCollection,
 }
 
+/// Parse a raw GeoJSON string (`FeatureCollection`, `Feature`, or `Geometry`)
+/// with strict size, recursion, and coordinate validation.
 pub fn parse_geojson_str(raw: &str) -> Result<ParsedGeoData, String> {
-    let geojson = raw
+    validate_payload_size(raw.len(), MAX_IMPORT_PAYLOAD_BYTES, "GeoJSON payload")?;
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err("GeoJSON payload is empty".into());
+    }
+
+    let geojson = trimmed
         .parse::<GeoJson>()
-        .map_err(|e| format!("Invalid GeoJSON: {}", e))?;
+        .map_err(|e| format!("Invalid GeoJSON: {e}"))?;
 
     let fc = match geojson {
         GeoJson::FeatureCollection(fc) => fc,
@@ -36,6 +48,14 @@ pub fn parse_geojson_str(raw: &str) -> Result<ParsedGeoData, String> {
         },
     };
 
+    analyze_feature_collection(fc)
+}
+
+/// Compute schema, geometry types, and bounding box directly from an in-memory
+/// `FeatureCollection` without redundant JSON serialize/re-parse roundtrips.
+pub fn analyze_feature_collection(fc: FeatureCollection) -> Result<ParsedGeoData, String> {
+    validate_feature_collection(&fc)?;
+
     let mut min_lng = f64::INFINITY;
     let mut min_lat = f64::INFINITY;
     let mut max_lng = f64::NEG_INFINITY;
@@ -44,28 +64,22 @@ pub fn parse_geojson_str(raw: &str) -> Result<ParsedGeoData, String> {
 
     let mut geom_type_set = HashSet::new();
     let mut property_field_types: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut scratch_coords: Vec<(f64, f64)> = Vec::new();
 
     for feature in &fc.features {
         if let Some(ref geom) = feature.geometry {
-            let type_name = match &geom.value {
-                GeoValue::Point(_) => "Point",
-                GeoValue::MultiPoint(_) => "MultiPoint",
-                GeoValue::LineString(_) => "LineString",
-                GeoValue::MultiLineString(_) => "MultiLineString",
-                GeoValue::Polygon(_) => "Polygon",
-                GeoValue::MultiPolygon(_) => "MultiPolygon",
-                GeoValue::GeometryCollection(_) => "GeometryCollection",
-            };
+            let type_name = geometry_type_name(&geom.value);
             geom_type_set.insert(type_name.to_string());
 
-            update_bounds_from_geom(
-                geom,
-                &mut min_lng,
-                &mut min_lat,
-                &mut max_lng,
-                &mut max_lat,
-                &mut has_coords,
-            );
+            scratch_coords.clear();
+            extract_valid_coords(geom, &mut scratch_coords);
+            for &(lng, lat) in &scratch_coords {
+                has_coords = true;
+                min_lng = min_lng.min(lng);
+                min_lat = min_lat.min(lat);
+                max_lng = max_lng.max(lng);
+                max_lat = max_lat.max(lat);
+            }
         }
 
         if let Some(ref props) = feature.properties {
@@ -79,9 +93,18 @@ pub fn parse_geojson_str(raw: &str) -> Result<ParsedGeoData, String> {
                     JsonValue::Null => ("null".to_string(), None),
                 };
 
-                property_field_types
-                    .entry(key.clone())
-                    .or_insert((ftype, sample));
+                // Upgrade previously observed "null" schema entries once a real value appears.
+                match property_field_types.get_mut(key) {
+                    Some((existing_type, existing_sample)) => {
+                        if existing_type == "null" && ftype != "null" {
+                            *existing_type = ftype;
+                            *existing_sample = sample;
+                        }
+                    }
+                    None => {
+                        property_field_types.insert(key.clone(), (ftype, sample));
+                    }
+                }
             }
         }
     }
@@ -116,83 +139,14 @@ pub fn parse_geojson_str(raw: &str) -> Result<ParsedGeoData, String> {
     })
 }
 
-fn update_bounds_from_geom(
-    geom: &Geometry,
-    min_lng: &mut f64,
-    min_lat: &mut f64,
-    max_lng: &mut f64,
-    max_lat: &mut f64,
-    has_coords: &mut bool,
-) {
-    match &geom.value {
-        GeoValue::Point(coords) => {
-            expand_bounds(
-                coords[0], coords[1], min_lng, min_lat, max_lng, max_lat, has_coords,
-            );
-        }
-        GeoValue::MultiPoint(coords_list) => {
-            for c in coords_list {
-                expand_bounds(c[0], c[1], min_lng, min_lat, max_lng, max_lat, has_coords);
-            }
-        }
-        GeoValue::LineString(coords_list) => {
-            for c in coords_list {
-                expand_bounds(c[0], c[1], min_lng, min_lat, max_lng, max_lat, has_coords);
-            }
-        }
-        GeoValue::MultiLineString(lines) => {
-            for line in lines {
-                for c in line {
-                    expand_bounds(c[0], c[1], min_lng, min_lat, max_lng, max_lat, has_coords);
-                }
-            }
-        }
-        GeoValue::Polygon(rings) => {
-            for ring in rings {
-                for c in ring {
-                    expand_bounds(c[0], c[1], min_lng, min_lat, max_lng, max_lat, has_coords);
-                }
-            }
-        }
-        GeoValue::MultiPolygon(polys) => {
-            for poly in polys {
-                for ring in poly {
-                    for c in ring {
-                        expand_bounds(c[0], c[1], min_lng, min_lat, max_lng, max_lat, has_coords);
-                    }
-                }
-            }
-        }
-        GeoValue::GeometryCollection(geoms) => {
-            for g in geoms {
-                update_bounds_from_geom(g, min_lng, min_lat, max_lng, max_lat, has_coords);
-            }
-        }
-    }
-}
-
-fn expand_bounds(
-    lng: f64,
-    lat: f64,
-    min_lng: &mut f64,
-    min_lat: &mut f64,
-    max_lng: &mut f64,
-    max_lat: &mut f64,
-    has_coords: &mut bool,
-) {
-    if lng.is_finite() && lat.is_finite() {
-        *has_coords = true;
-        if lng < *min_lng {
-            *min_lng = lng;
-        }
-        if lat < *min_lat {
-            *min_lat = lat;
-        }
-        if lng > *max_lng {
-            *max_lng = lng;
-        }
-        if lat > *max_lat {
-            *max_lat = lat;
-        }
+pub fn geometry_type_name(val: &GeoValue) -> &'static str {
+    match val {
+        GeoValue::Point(_) => "Point",
+        GeoValue::MultiPoint(_) => "MultiPoint",
+        GeoValue::LineString(_) => "LineString",
+        GeoValue::MultiLineString(_) => "MultiLineString",
+        GeoValue::Polygon(_) => "Polygon",
+        GeoValue::MultiPolygon(_) => "MultiPolygon",
+        GeoValue::GeometryCollection(_) => "GeometryCollection",
     }
 }

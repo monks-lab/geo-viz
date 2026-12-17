@@ -12,16 +12,34 @@ mod tests;
 use db::AppDb;
 use tauri::Manager;
 
+/// Initialize structured tracing subscriber once.
+pub fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    init_tracing();
+
+    let res = tauri::Builder::default()
         .setup(|app| {
-            let app_data_dir = app.path().app_data_dir().ok();
-            let db = tauri::async_runtime::block_on(async {
-                AppDb::init(app_data_dir)
-                    .await
-                    .expect("Failed to initialize SQLite database")
-            });
+            let app_data_dir = app.path().app_data_dir().map_err(|e| {
+                tracing::error!(error = %e, "Failed to resolve OS app_data_dir");
+                Box::<dyn std::error::Error>::from(format!(
+                    "Failed to resolve application data directory: {e}"
+                ))
+            })?;
+            let db =
+                tauri::async_runtime::block_on(async { AppDb::init(Some(app_data_dir)).await })
+                    .map_err(|e| {
+                        tracing::error!(error = %e, "Failed to initialize SQLite database");
+                        Box::<dyn std::error::Error>::from(e)
+                    })?;
             app.manage(db);
             Ok(())
         })
@@ -41,14 +59,49 @@ pub fn run() {
             commands::save_layer,
             commands::list_layers,
             commands::delete_layer,
-            // Calculation tabs
+            commands::reorder_layers,
+            // Calculation tabs & history
             commands::save_calculation_tab,
             commands::list_calculation_tabs,
             commands::delete_calculation_tab,
-            // SQL console & stats
+            commands::list_calculation_history,
+            commands::clear_calculation_history,
+            // SQL console, stats & maintenance
             commands::execute_sql_query,
             commands::get_database_stats,
-            // Geoprocessing tools
+            commands::vacuum_database,
+            // Settings
+            commands::get_settings,
+            commands::save_settings,
+            commands::reset_settings,
+            // Format conversion & export
+            commands::convert_format,
+            commands::export_dataset,
+            // Backend attribute table engine
+            commands::query_dataset_features,
+            commands::compute_column_stats,
+            commands::edit_feature_properties,
+            commands::delete_dataset_features,
+            // Measurement, Symbology, 3D, Terrain, CRS, R-tree Search
+            commands::measure_geometry,
+            commands::compute_class_breaks,
+            commands::generate_terrain_mesh,
+            commands::generate_extrusion_mesh,
+            commands::extract_elevation_profile,
+            commands::generate_contours,
+            commands::reproject_dataset,
+            commands::query_nearest_features,
+            commands::query_within_radius,
+            // Workspace bundles, sample presets, diagnostics
+            commands::export_project_bundle,
+            commands::import_project_bundle,
+            commands::create_sample_dataset,
+            commands::get_system_info,
+            // Bookmarks
+            commands::save_bookmark,
+            commands::list_bookmarks,
+            commands::delete_bookmark,
+            // Geoprocessing tools (32)
             commands::run_buffer_tool,
             commands::run_convex_hull_tool,
             commands::run_centroid_tool,
@@ -62,39 +115,30 @@ pub fn run() {
             commands::run_overlay_tool,
             commands::run_dissolve_tool,
             commands::run_spatial_join_tool,
-            // Spatial statistics
             commands::run_mean_center_tool,
             commands::run_median_center_tool,
             commands::run_directional_mean_tool,
             commands::run_morans_i_tool,
             commands::run_getis_ord_tool,
             commands::run_ols_tool,
-            // Geostatistics
             commands::run_idw_tool,
             commands::run_kriging_tool,
-            // Network
             commands::run_shortest_path_tool,
             commands::run_service_area_tool,
             commands::run_od_matrix_tool,
-            // Topology & joins
             commands::run_topology_tool,
             commands::run_join_csv_tool,
-            // Raster (Spatial Analyst)
             commands::run_slope_tool,
             commands::run_hillshade_tool,
             commands::run_raster_calculator_tool,
             commands::run_d8_tool,
             commands::run_zonal_stats_tool,
             commands::run_viewshed_tool,
-            // Calculation history
-            commands::list_calculation_history,
-            // Symbology
-            commands::compute_class_breaks,
-            // Bookmarks
-            commands::save_bookmark,
-            commands::list_bookmarks,
-            commands::delete_bookmark
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .run(tauri::generate_context!());
+
+    if let Err(err) = res {
+        tracing::error!(error = %err, "Tauri application terminated with error");
+        std::process::exit(1);
+    }
 }

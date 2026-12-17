@@ -1,36 +1,86 @@
-use geojson::{Feature, FeatureCollection, Geometry, Value as GeoValue};
+//! Spatial query & attribute filter using true `geo` topological predicates
+//! across ALL GeoJSON geometry types (`intersects`, `within`, `contains`,
+//! `disjoint`, `none`).
+
+use crate::gis::validate::{coord_xy, geojson_to_geo, IndexedBox};
+use geo::{BoundingRect, Contains, Geometry as GeoGeom, Intersects, Within};
+use geojson::{Feature, FeatureCollection};
+use rstar::{RTree, AABB};
 use serde_json::Value as JsonValue;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relation {
+    Intersects,
+    Within,
+    Contains,
+    Disjoint,
+    None,
+}
+
+impl Relation {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "intersects" | "overlaps" => Ok(Self::Intersects),
+            "within" | "within_polygons" | "inside" => Ok(Self::Within),
+            "contains" => Ok(Self::Contains),
+            "disjoint" | "outside" => Ok(Self::Disjoint),
+            "none" | "" => Ok(Self::None),
+            other => Err(format!(
+                "unknown spatial_relation '{other}' (expected intersects, within, contains, disjoint, or none)"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Intersects => "intersects",
+            Self::Within => "within",
+            Self::Contains => "contains",
+            Self::Disjoint => "disjoint",
+            Self::None => "none",
+        }
+    }
+}
 
 pub fn execute_spatial_query(
     source_fc: &FeatureCollection,
     filter_fc: Option<&FeatureCollection>,
-    spatial_relation: &str, // "within_polygons", "none"
+    spatial_relation: &str,
     attribute_field: Option<&str>,
-    attribute_op: Option<&str>, // "=", "!=", ">", "<", ">=", "<=", "contains"
+    attribute_op: Option<&str>,
     attribute_val: Option<&str>,
 ) -> Result<(FeatureCollection, serde_json::Value), String> {
+    let relation = Relation::parse(spatial_relation)?;
+
+    let filter_geoms: Vec<GeoGeom<f64>> = filter_fc
+        .map(|ffc| {
+            ffc.features
+                .iter()
+                .filter_map(|f| f.geometry.as_ref().and_then(geojson_to_geo))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Index filter geometries by bounding box for fast pre-filtering.
+    let filter_tree: RTree<IndexedBox> = RTree::bulk_load(
+        filter_geoms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| {
+                let r = g.bounding_rect()?;
+                Some(IndexedBox::from_corners(
+                    [r.min().x, r.min().y],
+                    [r.max().x, r.max().y],
+                    i,
+                ))
+            })
+            .collect(),
+    );
+
     let mut matched_features = Vec::new();
 
-    // Extract filter polygons if provided (each polygon is Vec<Vec<Vec<f64>>>: list of rings)
-    let mut filter_polys: Vec<Vec<Vec<Vec<f64>>>> = Vec::new();
-    if let Some(ffc) = filter_fc {
-        for f in &ffc.features {
-            if let Some(ref geom) = f.geometry {
-                match &geom.value {
-                    GeoValue::Polygon(rings) => filter_polys.push(rings.clone()),
-                    GeoValue::MultiPolygon(polys) => {
-                        for p in polys {
-                            filter_polys.push(p.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
     for feature in &source_fc.features {
-        // 1. Check attribute filter
+        // 1. Attribute filter
         let attr_match = if let (Some(field), Some(op), Some(val_str)) =
             (attribute_field, attribute_op, attribute_val)
         {
@@ -47,15 +97,13 @@ pub fn execute_spatial_query(
             continue;
         }
 
-        // 2. Check spatial relation filter (applies whenever a mask is supplied)
-        let spatial_match = if !filter_polys.is_empty() {
-            if let Some(ref geom) = feature.geometry {
-                geom_within_any_polygon(geom, &filter_polys)
-            } else {
-                false
-            }
-        } else {
+        // 2. Spatial predicate filter
+        let spatial_match = if relation == Relation::None || filter_geoms.is_empty() {
             true
+        } else if let Some(src_geom) = feature.geometry.as_ref().and_then(geojson_to_geo) {
+            eval_spatial_relation(&src_geom, &filter_geoms, &filter_tree, relation)
+        } else {
+            false
         };
 
         if spatial_match {
@@ -80,27 +128,62 @@ pub fn execute_spatial_query(
         "input_features": input_count,
         "matched_features": matched_count,
         "match_rate_percent": match_rate,
-        "spatial_relation": spatial_relation,
-        "attribute_condition": format!("{} {} {}", attribute_field.unwrap_or(""), attribute_op.unwrap_or(""), attribute_val.unwrap_or(""))
+        "spatial_relation": relation.as_str(),
+        "attribute_condition": format!(
+            "{} {} {}",
+            attribute_field.unwrap_or(""),
+            attribute_op.unwrap_or(""),
+            attribute_val.unwrap_or("")
+        )
     });
 
     Ok((out_fc, summary))
 }
 
-fn check_attribute_match(f: &Feature, field: &str, op: &str, target_val: &str) -> bool {
-    let props = match &f.properties {
-        Some(p) => p,
-        None => return false,
+fn eval_spatial_relation(
+    src: &GeoGeom<f64>,
+    filters: &[GeoGeom<f64>],
+    tree: &RTree<IndexedBox>,
+    relation: Relation,
+) -> bool {
+    let Some(rect) = src.bounding_rect() else {
+        return false;
     };
+    let env = AABB::from_corners([rect.min().x, rect.min().y], [rect.max().x, rect.max().y]);
 
-    let actual_val = match props.get(field) {
-        Some(v) => v,
-        None => return false,
+    match relation {
+        Relation::None => true,
+        Relation::Intersects => tree
+            .locate_in_envelope_intersecting(env)
+            .any(|cand| src.intersects(&filters[cand.index])),
+        Relation::Within => tree
+            .locate_in_envelope_intersecting(env)
+            .any(|cand| src.is_within(&filters[cand.index])),
+        Relation::Contains => tree
+            .locate_in_envelope_intersecting(env)
+            .any(|cand| src.contains(&filters[cand.index])),
+        Relation::Disjoint => !tree
+            .locate_in_envelope_intersecting(env)
+            .any(|cand| src.intersects(&filters[cand.index])),
+    }
+}
+
+fn check_attribute_match(f: &Feature, field: &str, op: &str, target_val: &str) -> bool {
+    let Some(props) = &f.properties else {
+        return false;
+    };
+    let Some(actual_val) = props.get(field) else {
+        return false;
     };
 
     match actual_val {
         JsonValue::Number(n) => {
-            if let (Some(num_actual), Ok(num_target)) = (n.as_f64(), target_val.parse::<f64>()) {
+            if let (Some(num_actual), Ok(num_target)) =
+                (n.as_f64(), target_val.trim().parse::<f64>())
+            {
+                if !num_actual.is_finite() || !num_target.is_finite() {
+                    return false;
+                }
                 match op {
                     "=" | "==" => (num_actual - num_target).abs() < 1e-9,
                     "!=" => (num_actual - num_target).abs() >= 1e-9,
@@ -121,8 +204,12 @@ fn check_attribute_match(f: &Feature, field: &str, op: &str, target_val: &str) -
                 "=" | "==" => s_lower == t_lower,
                 "!=" => s_lower != t_lower,
                 "contains" => s_lower.contains(&t_lower),
+                "starts_with" => s_lower.starts_with(&t_lower),
+                "ends_with" => s_lower.ends_with(&t_lower),
                 ">" => s_lower > t_lower,
+                ">=" => s_lower >= t_lower,
                 "<" => s_lower < t_lower,
+                "<=" => s_lower <= t_lower,
                 _ => false,
             }
         }
@@ -134,80 +221,52 @@ fn check_attribute_match(f: &Feature, field: &str, op: &str, target_val: &str) -
                 _ => false,
             }
         }
+        JsonValue::Null => match op {
+            "=" | "==" => target_val.eq_ignore_ascii_case("null") || target_val.is_empty(),
+            "!=" => !target_val.eq_ignore_ascii_case("null") && !target_val.is_empty(),
+            _ => false,
+        },
         _ => false,
     }
 }
 
+/// Panic-safe ray-casting point-in-ring test (kept public for compatibility).
 pub fn point_in_polygon_ring(pt: &[f64], ring: &[Vec<f64>]) -> bool {
     let n = ring.len();
     if n < 3 {
         return false;
     }
-    let (x, y) = (pt[0], pt[1]);
+    let Some((x, y)) = coord_xy(pt) else {
+        return false;
+    };
     let mut inside = false;
-
     let mut j = n - 1;
     for i in 0..n {
-        let (xi, yi) = (ring[i][0], ring[i][1]);
-        let (xj, yj) = (ring[j][0], ring[j][1]);
-
+        let (Some((xi, yi)), Some((xj, yj))) = (coord_xy(&ring[i]), coord_xy(&ring[j])) else {
+            j = i;
+            continue;
+        };
         let intersect = ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
         if intersect {
             inside = !inside;
         }
         j = i;
     }
-
     inside
 }
 
+/// Panic-safe point-in-polygon (outer ring minus interior holes).
 pub fn point_in_polygon(pt: &[f64], rings: &[Vec<Vec<f64>>]) -> bool {
     if rings.is_empty() {
         return false;
     }
-    // Check outer ring
     if !point_in_polygon_ring(pt, &rings[0]) {
         return false;
     }
-    // Check inner holes
     for hole in &rings[1..] {
         if point_in_polygon_ring(pt, hole) {
-            return false; // Point is inside hole
+            return false;
         }
     }
     true
-}
-
-fn geom_within_any_polygon(geom: &Geometry, filter_polys: &[Vec<Vec<Vec<f64>>>]) -> bool {
-    match &geom.value {
-        GeoValue::Point(coords) => {
-            for poly in filter_polys {
-                if point_in_polygon(coords, poly) {
-                    return true;
-                }
-            }
-            false
-        }
-        GeoValue::MultiPoint(points) => {
-            for pt in points {
-                for poly in filter_polys {
-                    if point_in_polygon(pt, poly) {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        GeoValue::LineString(coords) => {
-            for pt in coords {
-                for poly in filter_polys {
-                    if point_in_polygon(pt, poly) {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        _ => true,
-    }
 }

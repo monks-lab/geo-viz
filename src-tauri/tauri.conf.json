@@ -1,29 +1,29 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "geo-viz",
-  "version": "3.0.2",
+  "version": "4.0.0",
   "identifier": "com.miskat.geo-viz",
   "build": {
-    "beforeDevCommand": "dotnet watch run --project src/GeoViz.csproj",
+    "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "dotnet publish -c Release src/GeoViz.csproj -o dist",
-    "frontendDist": "../dist/wwwroot"
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "GeoViz Pro - Spatial Analysis & GIS Studio",
+        "title": "GeoViz — Spatial Analysis & GIS Studio",
         "width": 1280,
         "height": 820,
-        "minWidth": 720,
-        "minHeight": 520,
+        "minWidth": 960,
+        "minHeight": 600,
         "center": true,
         "resizable": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com https://server.arcgisonline.com https://*.tile.opentopomap.org; connect-src 'self'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https://tile.openstreetmap.org https://server.arcgisonline.com https://*.tile.opentopomap.org; worker-src 'self' blob:; connect-src 'self'"
     }
   },
   "bundle": {

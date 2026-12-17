@@ -1,3 +1,4 @@
+use crate::gis::validate::{coords_bbox, extract_valid_coords};
 use geojson::{Feature, FeatureCollection, Geometry, Value as GeoValue};
 use serde_json::Map;
 
@@ -15,9 +16,9 @@ pub fn calculate_bounding_boxes(
         for (i, feature) in fc.features.iter().enumerate() {
             if let Some(ref geom) = feature.geometry {
                 let mut coords = Vec::new();
-                super::convex_hull::extract_coords_from_geom(geom, &mut coords);
+                extract_valid_coords(geom, &mut coords);
 
-                if let Some(bbox) = get_bounds(&coords) {
+                if let Some(bbox) = coords_bbox(&coords) {
                     let poly = bbox_to_polygon(&bbox);
                     let mut props = feature.properties.clone().unwrap_or_else(Map::new);
                     props.insert("bbox_min_lng".to_string(), serde_json::json!(bbox[0]));
@@ -40,11 +41,11 @@ pub fn calculate_bounding_boxes(
         let mut all_coords = Vec::new();
         for feature in &fc.features {
             if let Some(ref geom) = feature.geometry {
-                super::convex_hull::extract_coords_from_geom(geom, &mut all_coords);
+                extract_valid_coords(geom, &mut all_coords);
             }
         }
 
-        if let Some(bbox) = get_bounds(&all_coords) {
+        if let Some(bbox) = coords_bbox(&all_coords) {
             let poly = bbox_to_polygon(&bbox);
             let mut props = Map::new();
             props.insert(
@@ -91,39 +92,6 @@ pub fn calculate_bounding_boxes(
     });
 
     Ok((out_fc, summary))
-}
-
-fn get_bounds(coords: &[Vec<f64>]) -> Option<[f64; 4]> {
-    if coords.is_empty() {
-        return None;
-    }
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-
-    for c in coords {
-        if c.len() >= 2 && c[0].is_finite() && c[1].is_finite() {
-            if c[0] < min_x {
-                min_x = c[0];
-            }
-            if c[1] < min_y {
-                min_y = c[1];
-            }
-            if c[0] > max_x {
-                max_x = c[0];
-            }
-            if c[1] > max_y {
-                max_y = c[1];
-            }
-        }
-    }
-
-    if min_x.is_finite() && max_x.is_finite() {
-        Some([min_x, min_y, max_x, max_y])
-    } else {
-        None
-    }
 }
 
 fn bbox_to_polygon(bbox: &[f64; 4]) -> Vec<Vec<Vec<f64>>> {

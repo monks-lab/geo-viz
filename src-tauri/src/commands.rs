@@ -1,19 +1,23 @@
 //! Tauri IPC command layer.
 //!
-//! Commands are deliberately thin adapters: all orchestration lives in the
-//! service modules, all persistence in `db::AppDb`.
+//! Thin `snake_case` adapters delegating 100% of orchestration to `services::*`
+//! and persistence to `db::AppDb`. Every command here has a 1:1 mirror in the
+//! optional dev/test `http_bridge` binary.
 
 use crate::db::AppDb;
 use crate::error::{AppError, AppResult};
+use crate::gis::validate::{validate_payload_size, MAX_BASE64_PAYLOAD_BYTES};
 use crate::models::*;
 use crate::services::{
     dataset_service,
     tool_service::{self, ToolKind, ToolParams},
+    workspace_service,
 };
+use serde_json::{Map, Value as JsonValue};
 use tauri::State;
 
 // ---------------------------------------------------------------------------
-// Ingestion & provisioning (backend-owned pipeline)
+// Ingestion & provisioning
 // ---------------------------------------------------------------------------
 
 #[tauri::command(rename_all = "snake_case")]
@@ -43,6 +47,10 @@ pub async fn add_result_layer(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn save_dataset(state: State<'_, AppDb>, dataset: DatasetDetail) -> AppResult<()> {
+    let raw = dataset.geojson.clone();
+    tokio::task::spawn_blocking(move || crate::gis::parser::parse_geojson_str(&raw))
+        .await?
+        .map_err(AppError::Parse)?;
     state.save_dataset(&dataset).await
 }
 
@@ -76,12 +84,20 @@ pub async fn list_layers(state: State<'_, AppDb>) -> AppResult<Vec<Layer>> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn delete_layer(state: State<'_, AppDb>, id: String) -> AppResult<bool> {
-    state.delete_layer(&id).await
+pub async fn delete_layer(state: State<'_, AppDb>, id: String) -> AppResult<DeleteLayerOutcome> {
+    state.delete_layer_atomic(&id).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reorder_layers(
+    state: State<'_, AppDb>,
+    layer_ids: Vec<String>,
+) -> AppResult<Vec<Layer>> {
+    state.reorder_layers(&layer_ids).await
 }
 
 // ---------------------------------------------------------------------------
-// Calculation tabs
+// Calculation tabs & history
 // ---------------------------------------------------------------------------
 
 #[tauri::command(rename_all = "snake_case")]
@@ -99,8 +115,21 @@ pub async fn delete_calculation_tab(state: State<'_, AppDb>, id: String) -> AppR
     state.delete_tab(&id).await
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_calculation_history(
+    state: State<'_, AppDb>,
+    limit: Option<i64>,
+) -> AppResult<Vec<CalculationHistory>> {
+    state.list_calculations(limit.unwrap_or(20)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn clear_calculation_history(state: State<'_, AppDb>) -> AppResult<usize> {
+    state.clear_calculation_history().await
+}
+
 // ---------------------------------------------------------------------------
-// SQL console & stats
+// SQL console, stats & DB maintenance
 // ---------------------------------------------------------------------------
 
 #[tauri::command(rename_all = "snake_case")]
@@ -113,8 +142,275 @@ pub async fn get_database_stats(state: State<'_, AppDb>) -> AppResult<DatabaseSt
     state.get_stats().await
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vacuum_database(state: State<'_, AppDb>) -> AppResult<DatabaseStats> {
+    state.vacuum().await
+}
+
 // ---------------------------------------------------------------------------
-// Geoprocessing tools (thin wrappers over `tool_service::run_tool`)
+// Settings (v4 SQLite-persisted)
+// ---------------------------------------------------------------------------
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_settings(state: State<'_, AppDb>) -> AppResult<AppSettings> {
+    state.get_settings().await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_settings(
+    state: State<'_, AppDb>,
+    settings: AppSettings,
+) -> AppResult<AppSettings> {
+    state.save_settings(&settings).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reset_settings(state: State<'_, AppDb>) -> AppResult<AppSettings> {
+    state.reset_settings().await
+}
+
+// ---------------------------------------------------------------------------
+// Format conversion & export
+// ---------------------------------------------------------------------------
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn convert_format(
+    input_format: String,
+    output_format: String,
+    content: String,
+) -> AppResult<FormatConvertResult> {
+    workspace_service::convert_format(input_format, output_format, content).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn export_dataset(
+    state: State<'_, AppDb>,
+    dataset_id: String,
+    format: String,
+) -> AppResult<FormatConvertResult> {
+    workspace_service::export_dataset(&state, &dataset_id, format).await
+}
+
+// ---------------------------------------------------------------------------
+// Backend Attribute Table Engine
+// ---------------------------------------------------------------------------
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+pub async fn query_dataset_features(
+    state: State<'_, AppDb>,
+    dataset_id: String,
+    search: Option<String>,
+    sort_by: Option<String>,
+    sort_dir: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> AppResult<FeatureQueryPage> {
+    workspace_service::query_dataset_features(
+        &state,
+        &dataset_id,
+        search,
+        sort_by,
+        sort_dir,
+        offset.unwrap_or(0),
+        limit.unwrap_or(200),
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn compute_column_stats(
+    state: State<'_, AppDb>,
+    dataset_id: String,
+    field: String,
+) -> AppResult<ColumnStats> {
+    workspace_service::compute_column_stats(&state, &dataset_id, field).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn edit_feature_properties(
+    state: State<'_, AppDb>,
+    dataset_id: String,
+    feature_index: usize,
+    properties: Map<String, JsonValue>,
+) -> AppResult<DatasetSummary> {
+    workspace_service::edit_feature_properties(&state, &dataset_id, feature_index, properties).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn delete_dataset_features(
+    state: State<'_, AppDb>,
+    dataset_id: String,
+    feature_indices: Vec<usize>,
+) -> AppResult<DatasetSummary> {
+    workspace_service::delete_dataset_features(&state, &dataset_id, feature_indices).await
+}
+
+// ---------------------------------------------------------------------------
+// Measurement, Symbology, 3D Meshes, Terrain & CRS Reprojection, R-Tree Search
+// ---------------------------------------------------------------------------
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn measure_geometry(mode: String, coords: Vec<[f64; 2]>) -> AppResult<MeasureResult> {
+    workspace_service::measure_geometry(&mode, &coords)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn compute_class_breaks(
+    state: State<'_, AppDb>,
+    dataset_id: String,
+    field: String,
+    method: String,
+    num_classes: Option<usize>,
+    n_classes: Option<usize>,
+    ramp: Option<String>,
+) -> AppResult<Vec<crate::gis::classification::ClassBreak>> {
+    let classes = num_classes.or(n_classes).unwrap_or(5);
+    workspace_service::compute_class_breaks(&state, &dataset_id, field, method, classes, ramp).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn generate_terrain_mesh(
+    state: State<'_, AppDb>,
+    raster_id: String,
+    max_res: Option<usize>,
+    vertical_exaggeration: Option<f64>,
+) -> AppResult<TerrainMeshResult> {
+    workspace_service::generate_terrain_mesh(&state, &raster_id, max_res, vertical_exaggeration)
+        .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn generate_extrusion_mesh(
+    state: State<'_, AppDb>,
+    dataset_id: String,
+    height_field: Option<String>,
+    height_scale: Option<f64>,
+    color_field: Option<String>,
+    ramp: Option<String>,
+) -> AppResult<ExtrusionMeshResult> {
+    workspace_service::generate_extrusion_mesh(
+        &state,
+        &dataset_id,
+        height_field,
+        height_scale,
+        color_field,
+        ramp,
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn extract_elevation_profile(
+    state: State<'_, AppDb>,
+    raster_id: String,
+    coords: Vec<[f64; 2]>,
+    samples: Option<usize>,
+) -> AppResult<ElevationProfileResult> {
+    workspace_service::extract_elevation_profile(&state, &raster_id, coords, samples).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn generate_contours(
+    state: State<'_, AppDb>,
+    raster_id: String,
+    interval: f64,
+    layer_name: Option<String>,
+) -> AppResult<SpatialAnalysisResult> {
+    workspace_service::generate_contours(&state, raster_id, interval, layer_name).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reproject_dataset(
+    state: State<'_, AppDb>,
+    dataset_id: String,
+    source_epsg: EpsgSpec,
+    target_epsg: EpsgSpec,
+    output_name: Option<String>,
+) -> AppResult<dataset_service::ImportOutcome> {
+    workspace_service::reproject_dataset(
+        &state,
+        &dataset_id,
+        source_epsg.to_crs_string(),
+        target_epsg.to_crs_string(),
+        output_name,
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn query_nearest_features(
+    state: State<'_, AppDb>,
+    dataset_id: String,
+    lng: f64,
+    lat: f64,
+    k: Option<usize>,
+) -> AppResult<SpatialSearchResult> {
+    workspace_service::query_nearest_features(&state, &dataset_id, lng, lat, k.unwrap_or(5)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn query_within_radius(
+    state: State<'_, AppDb>,
+    dataset_id: String,
+    lng: f64,
+    lat: f64,
+    radius_meters: f64,
+) -> AppResult<SpatialSearchResult> {
+    workspace_service::query_within_radius(&state, &dataset_id, lng, lat, radius_meters).await
+}
+
+// ---------------------------------------------------------------------------
+// Workspace Bundles, Samples & System Diagnostics
+// ---------------------------------------------------------------------------
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn export_project_bundle(state: State<'_, AppDb>) -> AppResult<String> {
+    workspace_service::export_project_bundle(&state).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn import_project_bundle(
+    state: State<'_, AppDb>,
+    bundle_json: String,
+) -> AppResult<ProjectBundleImportResult> {
+    workspace_service::import_project_bundle(&state, &bundle_json).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn create_sample_dataset(
+    state: State<'_, AppDb>,
+    preset: String,
+) -> AppResult<SampleDatasetOutcome> {
+    workspace_service::create_sample_dataset(&state, &preset).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_system_info(state: State<'_, AppDb>) -> AppResult<SystemInfo> {
+    Ok(workspace_service::get_system_info(&state, "tauri"))
+}
+
+// ---------------------------------------------------------------------------
+// Spatial bookmarks
+// ---------------------------------------------------------------------------
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_bookmark(state: State<'_, AppDb>, bookmark: MapBookmark) -> AppResult<()> {
+    state.save_bookmark(&bookmark).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_bookmarks(state: State<'_, AppDb>) -> AppResult<Vec<MapBookmark>> {
+    state.list_bookmarks().await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn delete_bookmark(state: State<'_, AppDb>, id: String) -> AppResult<bool> {
+    state.delete_bookmark(&id).await
+}
+
+// ---------------------------------------------------------------------------
+// Geoprocessing tools (32 existing tools preserved 1:1)
 // ---------------------------------------------------------------------------
 
 macro_rules! tool_command {
@@ -154,7 +450,6 @@ tool_command!(run_spatial_binning_tool { grid_type: String, cell_size_km: f64 } 
 tool_command!(run_random_points_tool { count: usize, restrict_to_polygons: bool } => ToolKind::RandomPoints,
     ToolParams { count: Some(count), restrict_to_polygons, ..Default::default() });
 
-/// Spatial query keeps its richer signature because of its secondary mask input.
 #[tauri::command(rename_all = "snake_case")]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_spatial_query_tool(
@@ -188,7 +483,6 @@ pub async fn run_spatial_query_tool(
     .await
 }
 
-/// Distance matrix treats its secondary input as the optional target set.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn run_distance_matrix_tool(
     state: State<'_, AppDb>,
@@ -213,8 +507,6 @@ pub async fn run_distance_matrix_tool(
     .await
 }
 
-/// Overlay analysis: intersection / difference / symmetric difference / clip
-/// against a boundary dataset supplied as the secondary input.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn run_overlay_tool(
     state: State<'_, AppDb>,
@@ -261,7 +553,6 @@ pub async fn run_dissolve_tool(
     .await
 }
 
-/// Spatial join attaches attributes of the polygon target layer onto the source.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn run_spatial_join_tool(
     state: State<'_, AppDb>,
@@ -283,56 +574,6 @@ pub async fn run_spatial_join_tool(
     )
     .await
 }
-
-// ---------------------------------------------------------------------------
-// Symbology: attribute classification for categorized/graduated rendering
-// ---------------------------------------------------------------------------
-
-#[tauri::command(rename_all = "snake_case")]
-pub async fn compute_class_breaks(
-    state: State<'_, AppDb>,
-    dataset_id: String,
-    field: String,
-    method: String,
-    n_classes: usize,
-) -> AppResult<Vec<crate::gis::classification::ClassBreak>> {
-    let detail = state
-        .get_dataset_detail(&dataset_id)
-        .await?
-        .ok_or_else(|| AppError::Parse(format!("dataset '{dataset_id}' was not found")))?;
-
-    let fc = crate::gis::parser::parse_geojson_str(&detail.geojson)
-        .map_err(|e| AppError::Parse(format!("stored dataset is invalid: {e}")))?;
-
-    let values = crate::gis::classification::numeric_values(&fc.feature_collection, &field);
-    let parsed_method = crate::gis::classification::ClassificationMethod::parse(&method)
-        .map_err(AppError::Parse)?;
-    crate::gis::classification::compute_breaks(&values, parsed_method, n_classes)
-        .map_err(AppError::Analysis)
-}
-
-// ---------------------------------------------------------------------------
-// Spatial bookmarks
-// ---------------------------------------------------------------------------
-
-#[tauri::command(rename_all = "snake_case")]
-pub async fn save_bookmark(state: State<'_, AppDb>, bookmark: MapBookmark) -> AppResult<()> {
-    state.save_bookmark(&bookmark).await
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub async fn list_bookmarks(state: State<'_, AppDb>) -> AppResult<Vec<MapBookmark>> {
-    state.list_bookmarks().await
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub async fn delete_bookmark(state: State<'_, AppDb>, id: String) -> AppResult<bool> {
-    state.delete_bookmark(&id).await
-}
-
-// ---------------------------------------------------------------------------
-// Spatial Statistics, Geostatistics, Network, Topology, Joins
-// ---------------------------------------------------------------------------
 
 tool_command!(run_mean_center_tool { } => ToolKind::MeanCenter, ToolParams::default());
 tool_command!(run_median_center_tool { } => ToolKind::MedianCenter, ToolParams::default());
@@ -595,10 +836,14 @@ pub async fn import_raster(
     name: Option<String>,
     tiff_base64: String,
 ) -> AppResult<RasterSummary> {
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(tiff_base64.as_bytes())
-        .map_err(|e| AppError::Parse(format!("invalid base64 TIFF payload: {e}")))?;
+    validate_payload_size(
+        tiff_base64.len(),
+        MAX_BASE64_PAYLOAD_BYTES,
+        "GeoTIFF base64 payload",
+    )
+    .map_err(AppError::Validation)?;
+    let bytes =
+        tokio::task::spawn_blocking(move || dataset_service::decode_base64(&tiff_base64)).await??;
     tool_service::import_raster(&state, name, &bytes).await
 }
 
@@ -629,8 +874,7 @@ macro_rules! raster_command {
     };
 }
 
-raster_command!(run_slope_tool { } => ToolKind::Slope,
-    ToolParams::default());
+raster_command!(run_slope_tool { } => ToolKind::Slope, ToolParams::default());
 
 raster_command!(run_hillshade_tool { azimuth: Option<f64>, altitude: Option<f64> } => ToolKind::Hillshade,
     ToolParams { azimuth, altitude, ..Default::default() });
@@ -638,8 +882,7 @@ raster_command!(run_hillshade_tool { azimuth: Option<f64>, altitude: Option<f64>
 raster_command!(run_raster_calculator_tool { expression: String, second_raster_id: Option<String> } => ToolKind::RasterCalculator,
     ToolParams { expression: Some(expression), second_raster_id, ..Default::default() });
 
-raster_command!(run_d8_tool { } => ToolKind::D8Flow,
-    ToolParams::default());
+raster_command!(run_d8_tool { } => ToolKind::D8Flow, ToolParams::default());
 
 raster_command!(run_viewshed_tool { observer_lng: f64, observer_lat: f64, observer_height_m: Option<f64> } => ToolKind::Viewshed,
     ToolParams { observer_lng: Some(observer_lng), observer_lat: Some(observer_lat), observer_height_m, ..Default::default() });
@@ -651,7 +894,6 @@ pub async fn run_zonal_stats_tool(
     filter_dataset_id: Option<String>,
     tab_id: String,
 ) -> AppResult<SpatialAnalysisResult> {
-    // Zonal stats is vector-adjacent: route through run_tool with the raster id in params.
     tool_service::run_tool(
         &state,
         ToolKind::ZonalStats,
@@ -665,16 +907,4 @@ pub async fn run_zonal_stats_tool(
         tab_id,
     )
     .await
-}
-
-// ---------------------------------------------------------------------------
-// Calculation history
-// ---------------------------------------------------------------------------
-
-#[tauri::command(rename_all = "snake_case")]
-pub async fn list_calculation_history(
-    state: State<'_, AppDb>,
-    limit: Option<i64>,
-) -> AppResult<Vec<CalculationHistory>> {
-    state.list_calculations(limit.unwrap_or(15)).await
 }

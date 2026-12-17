@@ -5,6 +5,35 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-15
+
+Major release: **Full React 19 + TypeScript + Vite + 3D GIS rebuild, Rust engine security & algorithm hardening, and zero-vulnerability supply chain.**
+
+### Added
+- **Modern React 19 + TypeScript + Vite 8 frontend**: Rebuilt the entire UI on Tailwind CSS v4, shadcn/ui (Radix UI), restrained Aceternity UI surfaces (`FloatingDock`, `SpotlightCard`, `AnimatedTabs`, `CompareCurtain`), `lucide-react`, Zustand, `@tanstack/react-virtual`, and `sonner`, replacing Blazor WASM for smaller bundle footprint, faster startup, direct JS/WebGL/GIS library integration, and broader contributor ergonomics.
+- **Lazy-loaded 3D Geospatial Viewport (`Three.js` + Rust `gis/mesh3d.rs`)**: Toggle 2D ↔ 3D (`V`) to inspect meters-rebased DEM terrain elevation meshes, extruded choropleth polygons, and point spikes with OrbitControls, GSAP camera presets, raycast picking, and graceful WebGL fallback.
+- **6-Section SQLite-Persisted Settings Page** (`get_settings`, `save_settings`, `reset_settings`): Appearance & Motion (Obsidian Dark / Alabaster Light / System, 4 WCAG AA+ accent presets, density, font scale, motion control), Map & Viewport (default basemap, DD/DMS/UTM coordinates, metric/imperial/nautical units), 3D Viewport controls, Geoprocessing defaults, Data/Raster manager + Project Bundle export/import + SQLite Vacuum, and Keyboard Shortcuts & System Diagnostics.
+- **New Pure-Rust GIS & Raster Capabilities (77 IPC commands, 36 tools)**:
+  - **CRS Reprojection** (`reproject_dataset` via `proj4rs`: WGS84, Web Mercator, UTM, PROJ/EPSG specs)
+  - **Compressed & Tiled GeoTIFFs** (`tiff 0.11` with LZW/Deflate, big-endian, and `GDAL_NODATA` support)
+  - **Marching Squares Contour Generation** (`generate_contours`) & **DEM Elevation Profiles** (`extract_elevation_profile`)
+  - **R-tree Spatial Indexing & Search** (`rstar` + `rayon` + `spawn_blocking`, `query_nearest_features`, `query_within_radius`)
+  - **Server-Side Attribute Engine** (`query_dataset_features`, `compute_column_stats`, `edit_feature_properties`, `delete_dataset_features`) with numeric-safe sorting and pagination
+  - **Backend Geodesic Measurement** (`measure_geometry`), **Layer Reordering** (`reorder_layers`), **Atomic Layer Deletion**, **Unified Format Converter & Exporter** (`convert_format`, `export_dataset` across GeoJSON/WKT/CSV/KML/GPX), **Jenks Natural Breaks / Std Dev / Categorical classification** + 9 color ramps, and **4 offline sample dataset presets** (`create_sample_dataset`)
+- **Map Studio UX upgrades**: Zero-network **Offline Grid** basemap, `Ctrl+K` Command Palette (`cmdk`), side-by-side **Swipe / Compare** curtain, live choropleth legends, and local `@fontsource-variable` Inter & JetBrains Mono fonts (zero CDN requests, 616 B SVG favicon replacing 1.21 MB PNG).
+- **Dev/Test Localhost HTTP Bridge** (`src-tauri/src/bin/http_bridge.rs`, Cargo feature `http-bridge`, OFF by default): Loopback-only (`127.0.0.1`) Axum test harness with per-launch token + `Host`/`Origin` validation mirroring all 77 `snake_case` IPC commands for automated browser E2E testing without weakening the shipping desktop binary or CSP.
+
+### Changed
+- **Rust supply chain & observability**: Upgraded dependencies to **0 `cargo audit` vulnerabilities** (down from 21), replaced unmaintained `chrono` with `jiff`, trimmed `tokio` features, switched `zip` to deflate-only, added `thiserror`-based sanitized `AppError` + `tracing`/`tracing-subscriber` diagnostics, and kept pure-Rust zero-FFI discipline (explicitly rejecting `blaze` and `rig-core`).
+- **Database migrations & safety**: Added versioned idempotent v3→v4 migrations (`PRAGMA user_version = 4`), `#[serde(default)]` on persisted wire structs, missing indexes, atomic transactions on import/delete, and removed the startup `.expect()` panic.
+- **CI, build scripts, and CSP**: Migrated `.github/workflows/{tests,build-all}.yml`, `build-{windows.ps1,linux.sh,macos.sh}`, and `src-tauri/tauri.conf.json` from `.NET 8` to Node 20+/22 + Vite; added cross-platform Rust matrix (Linux/macOS/Windows), `cargo audit`, and `npm audit --audit-level=high`; removed `'wasm-unsafe-eval'` from Tauri CSP while adding `worker-src 'self' blob:`.
+
+### Fixed
+- **SQL Console security**: Moved `execute_sql_query` to a dedicated read-only SQLite pool (`read_only(true)` + `PRAGMA query_only = ON`) with single-statement validation (blocking `PRAGMA`, writes, and `;`-stacked queries), 5,000-row cap, and 5-second timeout.
+- **Parser & DoS hardening (`gis/validate.rs`)**: Enforced finite 2D coordinate validation, 50 MiB payload / 100 MiB ZIP decompression limits, GeoTIFF dimension bounds, and recursion depth caps across WKB, XML, raster calculator, and Douglas-Peucker.
+- **GIS algorithm accuracy**: Fixed 2× polygon area under-reporting (now WGS84 `geo::GeodesicArea`), degrees-to-radians `.cos()` in raster cell sizing & viewshed, 3×3 Horn slope/aspect orientation, true outward polygon buffers with holes, Cliff & Ord Moran's I variance, aligned Getis-Ord Gi* indexing, fault-tolerant OLS regression, averaged Kriging variogram bins, axial hexbin tessellation, snapped A* network heuristic, exact `geo` predicates in spatial query/join, Shapefile MultiPolygon ring classification, KML CDATA/entities/SchemaData, and GeoPackage view/EWKB SRID handling.
+- **Frontend runtime & accessibility fixes**: Registered missing `convert_format` command, populated live SQL & Database sidebar, isolated per-tab calculation state & topology rule selection, fixed all 17 missing tool icons, escaped both popup keys & values against XSS, resolved scale-bar/toolbar overlaps, fixed light/dark WCAG AA+ contrast failures, and migrated legacy `localStorage` preferences into SQLite Settings.
+
 ## [3.0.2] - 2026-08-25
 
 ### Fixed
@@ -82,7 +111,6 @@ First stable release. The IPC surface, persistence schema and tool catalogue are
 
 ### Fixed
 - **Critical**: importing datasets (GeoJSON/Shapefile/KML/KMZ/GPX/GeoPackage) and running geoprocessing tools failed with `invalid args … missing required key <camelCase>`. Tauri expects camelCase argument keys by default while GeoViz sends snake_case; every command now declares `#[tauri::command(rename_all = "snake_case")]` so the IPC contract matches the codebase-wide snake_case convention. Documented in ARCHITECTURE.md and enforced via the contributing checklist.
-
 
 ## [0.2.0] - 2026-08-24
 

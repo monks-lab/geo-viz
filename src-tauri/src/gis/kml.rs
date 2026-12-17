@@ -1,13 +1,17 @@
-//! KML (`.kml`) and KMZ (`.kmz`, zipped KML) ingestion.
+//! KML (`.kml`) and KMZ (`.kmz`, zipped KML) ingestion and GeoJSON->KML export.
 
-use super::parser::ParsedGeoData;
+use super::parser::{analyze_feature_collection, ParsedGeoData};
+use super::validate::{
+    coord_xy, ensure_ring_closed, read_bounded_string, validate_payload_size,
+    MAX_DECOMPRESSED_BYTES, MAX_IMPORT_PAYLOAD_BYTES, MAX_ZIP_ENTRIES,
+};
 use super::xml_tree::{parse_document, XmlElement};
-use crate::gis::parser::parse_geojson_str;
 use geojson::{Feature, FeatureCollection, Geometry, Value as GeoValue};
 use serde_json::{Map, Value as JsonValue};
 
 /// Parse a KML document (raw XML text) into a GeoJSON feature collection.
 pub fn parse_kml_str(xml: &str) -> Result<ParsedGeoData, String> {
+    validate_payload_size(xml.len(), MAX_IMPORT_PAYLOAD_BYTES, "KML document")?;
     let roots = parse_document(xml)?;
     let mut features = Vec::new();
     for root in &roots {
@@ -16,27 +20,46 @@ pub fn parse_kml_str(xml: &str) -> Result<ParsedGeoData, String> {
     if features.is_empty() {
         return Err("no usable <Placemark> geometries found in KML".into());
     }
-    build(features)
+    analyze_feature_collection(FeatureCollection {
+        bbox: None,
+        features,
+        foreign_members: None,
+    })
 }
 
-/// Parse a KMZ archive: locate the KML document and parse it.
+/// Parse a KMZ archive: locate the KML document with ZIP-bomb protections and parse it.
 pub fn parse_kmz_bytes(bytes: &[u8]) -> Result<ParsedGeoData, String> {
+    validate_payload_size(bytes.len(), MAX_IMPORT_PAYLOAD_BYTES, "KMZ archive")?;
     let cursor = std::io::Cursor::new(bytes);
     let mut zip = zip::ZipArchive::new(cursor).map_err(|e| format!("invalid KMZ archive: {e}"))?;
 
-    // Prefer doc.kml; otherwise the first non-metadata *.kml entry.
+    if zip.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "KMZ archive contains {} entries (maximum {MAX_ZIP_ENTRIES})",
+            zip.len()
+        ));
+    }
+
+    // Prefer doc.kml; otherwise the first non-metadata, non-macOS *.kml entry.
     let mut chosen: Option<String> = None;
     for i in 0..zip.len() {
         let name = zip
             .by_index(i)
             .map_err(|e| format!("corrupt KMZ entry: {e}"))?
             .name()
-            .to_string();
+            .map_err(|e| format!("invalid KMZ entry name: {e}"))?
+            .into_owned();
         let lower = name.to_lowercase();
-        if !lower.ends_with(".kml") || lower.contains("metadata") {
+        if !lower.ends_with(".kml")
+            || lower.contains("metadata")
+            || lower.contains("__macosx")
+            || lower.starts_with('.')
+            || lower.contains("/.")
+            || lower.contains("\\.")
+        {
             continue;
         }
-        let is_doc_kml = lower == "doc.kml";
+        let is_doc_kml = lower == "doc.kml" || lower.ends_with("/doc.kml");
         if is_doc_kml || chosen.is_none() {
             chosen = Some(name);
             if is_doc_kml {
@@ -46,15 +69,187 @@ pub fn parse_kmz_bytes(bytes: &[u8]) -> Result<ParsedGeoData, String> {
     }
     let kml_name = chosen.ok_or("KMZ archive contains no .kml document")?;
 
-    let mut content = String::new();
-    {
-        let mut file = zip
+    let content = {
+        let file = zip
             .by_name(&kml_name)
             .map_err(|e| format!("failed to read {kml_name}: {e}"))?;
-        std::io::Read::read_to_string(&mut file, &mut content)
-            .map_err(|e| format!("failed to decode {kml_name}: {e}"))?;
-    }
+        read_bounded_string(file, MAX_DECOMPRESSED_BYTES, &kml_name)?
+    };
     parse_kml_str(&content)
+}
+
+/// Export a GeoJSON `FeatureCollection` into a standards-compliant KML 2.2 document.
+pub fn geojson_to_kml(fc: &FeatureCollection) -> Result<String, String> {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<kml xmlns=\"http://www.opengis.net/kml/2.2\">\n<Document>\n",
+    );
+
+    for (idx, feature) in fc.features.iter().enumerate() {
+        let Some(ref geom) = feature.geometry else {
+            continue;
+        };
+        let geom_xml = geometry_to_kml(&geom.value);
+        if geom_xml.is_empty() {
+            continue;
+        }
+        out.push_str("  <Placemark>\n");
+        let name = feature
+            .properties
+            .as_ref()
+            .and_then(|p| p.get("name"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("Feature {}", idx + 1));
+        out.push_str(&format!("    <name>{}</name>\n", escape_xml(&name)));
+
+        if let Some(ref props) = feature.properties {
+            if let Some(desc) = props.get("description").and_then(|v| v.as_str()) {
+                out.push_str(&format!(
+                    "    <description>{}</description>\n",
+                    escape_xml(desc)
+                ));
+            }
+            let extra: Vec<(&String, &JsonValue)> = props
+                .iter()
+                .filter(|(k, _)| k.as_str() != "name" && k.as_str() != "description")
+                .collect();
+            if !extra.is_empty() {
+                out.push_str("    <ExtendedData>\n");
+                for (k, v) in extra {
+                    let s = match v {
+                        JsonValue::String(s) => s.clone(),
+                        JsonValue::Null => String::new(),
+                        other => other.to_string(),
+                    };
+                    out.push_str(&format!(
+                        "      <Data name=\"{}\"><value>{}</value></Data>\n",
+                        escape_xml(k),
+                        escape_xml(&s)
+                    ));
+                }
+                out.push_str("    </ExtendedData>\n");
+            }
+        }
+        out.push_str("    ");
+        out.push_str(&geom_xml);
+        out.push_str("\n  </Placemark>\n");
+    }
+
+    out.push_str("</Document>\n</kml>\n");
+    Ok(out)
+}
+
+fn geometry_to_kml(val: &GeoValue) -> String {
+    match val {
+        GeoValue::Point(c) => coord_xy(c)
+            .map(|(x, y)| format!("<Point><coordinates>{x},{y}</coordinates></Point>"))
+            .unwrap_or_default(),
+        GeoValue::LineString(pts) => {
+            let s = format_kml_coords(pts);
+            if s.is_empty() {
+                String::new()
+            } else {
+                format!("<LineString><coordinates>{s}</coordinates></LineString>")
+            }
+        }
+        GeoValue::Polygon(rings) => polygon_to_kml(rings),
+        GeoValue::MultiPoint(pts) => {
+            let inner: String = pts
+                .iter()
+                .filter_map(|c| {
+                    coord_xy(c)
+                        .map(|(x, y)| format!("<Point><coordinates>{x},{y}</coordinates></Point>"))
+                })
+                .collect();
+            if inner.is_empty() {
+                String::new()
+            } else {
+                format!("<MultiGeometry>{inner}</MultiGeometry>")
+            }
+        }
+        GeoValue::MultiLineString(lines) => {
+            let inner: String = lines
+                .iter()
+                .map(|l| format_kml_coords(l))
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("<LineString><coordinates>{s}</coordinates></LineString>"))
+                .collect();
+            if inner.is_empty() {
+                String::new()
+            } else {
+                format!("<MultiGeometry>{inner}</MultiGeometry>")
+            }
+        }
+        GeoValue::MultiPolygon(polys) => {
+            let inner: String = polys
+                .iter()
+                .map(|p| polygon_to_kml(p))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if inner.is_empty() {
+                String::new()
+            } else {
+                format!("<MultiGeometry>{inner}</MultiGeometry>")
+            }
+        }
+        GeoValue::GeometryCollection(geoms) => {
+            let inner: String = geoms
+                .iter()
+                .map(|g| geometry_to_kml(&g.value))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if inner.is_empty() {
+                String::new()
+            } else {
+                format!("<MultiGeometry>{inner}</MultiGeometry>")
+            }
+        }
+    }
+}
+
+fn polygon_to_kml(rings: &[Vec<Vec<f64>>]) -> String {
+    let Some(outer) = rings.first() else {
+        return String::new();
+    };
+    let outer_str = format_kml_coords(outer);
+    if outer_str.is_empty() {
+        return String::new();
+    }
+    let mut xml = format!(
+        "<Polygon><outerBoundaryIs><LinearRing><coordinates>{outer_str}</coordinates></LinearRing></outerBoundaryIs>"
+    );
+    for inner in &rings[1..] {
+        let s = format_kml_coords(inner);
+        if !s.is_empty() {
+            xml.push_str(&format!(
+                "<innerBoundaryIs><LinearRing><coordinates>{s}</coordinates></LinearRing></innerBoundaryIs>"
+            ));
+        }
+    }
+    xml.push_str("</Polygon>");
+    xml
+}
+
+fn format_kml_coords(pts: &[Vec<f64>]) -> String {
+    pts.iter()
+        .filter_map(|c| coord_xy(c).map(|(x, y)| format!("{x},{y}")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -66,15 +261,13 @@ fn collect_placemark_features(node: &XmlElement, out: &mut Vec<Feature>) {
         for feature in placemark_to_features(node) {
             out.push(feature);
         }
-        return; // do not recurse into nested placemarks from here
+        return;
     }
     for child in &node.children {
         collect_placemark_features(child, out);
     }
 }
 
-/// One Placemark may hold a MultiGeometry with several parts; each part is
-/// emitted as its own feature sharing the same properties (QGIS-style flatten).
 fn placemark_to_features(placemark: &XmlElement) -> Vec<Feature> {
     let properties = extract_properties(placemark);
 
@@ -84,7 +277,7 @@ fn placemark_to_features(placemark: &XmlElement) -> Vec<Feature> {
         placemark.find_all(name, &mut found);
         geom_elems.extend(found);
     }
-    // Keep only outermost geometry elements (skip children already covered).
+    // Keep only outermost geometry elements.
     let geoms: Vec<&XmlElement> = geom_elems
         .iter()
         .copied()
@@ -129,22 +322,39 @@ fn extract_properties(placemark: &XmlElement) -> Map<String, JsonValue> {
         }
     }
 
-    // ExtendedData/Data[name]/value and SchemaData/SimpleData[name]
+    // ExtendedData/Data[name]/value AND ExtendedData/SchemaData/SimpleData[name]
     if let Some(extended) = placemark.find_first("extendeddata") {
-        for data in extended.children.iter() {
-            let key = data.attr("name").map(str::to_string);
-            let value = match data.name.as_str() {
-                "data" => data.child("value").map(|v| v.text.clone()),
-                "simpledata" => Some(data.text.clone()),
-                _ => None,
-            };
-            if let (Some(key), Some(value)) = (key, value) {
-                props.insert(key, JsonValue::String(value));
+        let mut data_nodes = Vec::new();
+        extended.find_all("data", &mut data_nodes);
+        for data in data_nodes {
+            if let (Some(key), Some(val_el)) = (data.attr("name"), data.child("value")) {
+                props.insert(key.to_string(), parse_typed_value(&val_el.text));
+            }
+        }
+
+        let mut simple_nodes = Vec::new();
+        extended.find_all("simpledata", &mut simple_nodes);
+        for sd in simple_nodes {
+            if let Some(key) = sd.attr("name") {
+                props.insert(key.to_string(), parse_typed_value(&sd.text));
             }
         }
     }
 
     props
+}
+
+fn parse_typed_value(raw: &str) -> JsonValue {
+    let trimmed = raw.trim();
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return JsonValue::from(n);
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        if f.is_finite() {
+            return JsonValue::from(f);
+        }
+    }
+    JsonValue::String(raw.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -153,9 +363,15 @@ fn extract_properties(placemark: &XmlElement) -> Map<String, JsonValue> {
 
 fn element_to_geometry(el: &XmlElement) -> Option<Geometry> {
     match el.name.as_str() {
-        "point" => Some(Geometry::new(GeoValue::Point(ring_coords(el)?.pop()?))),
-        "linestring" => Some(Geometry::new(GeoValue::LineString(coords_list(el)?))),
-        "linearring" => Some(Geometry::new(GeoValue::LineString(coords_list(el)?))),
+        "point" => {
+            let mut coords = coords_list(el)?;
+            let first = coords.drain(..1).next()?;
+            Some(Geometry::new(GeoValue::Point(first)))
+        }
+        "linestring" | "linearring" => {
+            let pts = coords_list(el)?;
+            (pts.len() >= 2).then(|| Geometry::new(GeoValue::LineString(pts)))
+        }
         "polygon" => polygon_geometry(el),
         "multigeometry" => {
             let mut parts = Vec::new();
@@ -171,17 +387,24 @@ fn element_to_geometry(el: &XmlElement) -> Option<Geometry> {
 }
 
 fn polygon_geometry(el: &XmlElement) -> Option<Geometry> {
-    let outer = el
+    let mut outer = el
         .children
         .iter()
         .find(|c| c.name == "outerboundaryis")
         .and_then(|o| o.find_first("linearring"))
         .and_then(coords_list)?;
+    if outer.len() < 3 {
+        return None;
+    }
+    ensure_ring_closed(&mut outer);
     let mut rings = vec![outer];
 
     for inner in el.children.iter().filter(|c| c.name == "innerboundaryis") {
-        if let Some(ring) = inner.find_first("linearring").and_then(coords_list) {
-            rings.push(ring);
+        if let Some(mut ring) = inner.find_first("linearring").and_then(coords_list) {
+            if ring.len() >= 3 {
+                ensure_ring_closed(&mut ring);
+                rings.push(ring);
+            }
         }
     }
 
@@ -191,11 +414,8 @@ fn polygon_geometry(el: &XmlElement) -> Option<Geometry> {
 /// `<coordinates>lon,lat[,alt] ...</coordinates>` -> list of [lon, lat].
 fn coords_list(el: &XmlElement) -> Option<Vec<Vec<f64>>> {
     let coords_el = el.find_first("coordinates")?;
-    Some(parse_coordinates_text(&coords_el.text))
-}
-
-fn ring_coords(el: &XmlElement) -> Option<Vec<Vec<f64>>> {
-    coords_list(el)
+    let pts = parse_coordinates_text(&coords_el.text);
+    (!pts.is_empty()).then_some(pts)
 }
 
 pub(super) fn parse_coordinates_text(text: &str) -> Vec<Vec<f64>> {
@@ -208,20 +428,9 @@ fn parse_coord_token(token: &str) -> Option<Vec<f64>> {
     let mut parts = token.split(',');
     let lon: f64 = parts.next()?.trim().parse().ok()?;
     let lat: f64 = parts.next()?.trim().parse().ok()?;
-    // Altitude, when present, is intentionally dropped (2D dataset).
-    let _ = parts.next();
+    let _ = parts.next(); // optional altitude
     if !lon.is_finite() || !lat.is_finite() {
         return None;
     }
     Some(vec![lon, lat])
-}
-
-fn build(features: Vec<Feature>) -> Result<ParsedGeoData, String> {
-    let fc = FeatureCollection {
-        bbox: None,
-        features,
-        foreign_members: None,
-    };
-    let json = serde_json::to_string(&fc).map_err(|e| e.to_string())?;
-    parse_geojson_str(&json)
 }

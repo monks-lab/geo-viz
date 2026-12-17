@@ -1,3 +1,4 @@
+use crate::gis::validate::extract_valid_coords;
 use geo::{ConvexHull, Coord, MultiPoint, Polygon};
 use geojson::{Feature, FeatureCollection, Geometry, Value as GeoValue};
 use serde_json::Map;
@@ -14,18 +15,24 @@ pub fn calculate_convex_hull(
 
     if per_feature {
         for (i, f) in fc.features.iter().enumerate() {
-            let coords = extract_coords_from_feature(f);
+            let mut coords = Vec::new();
+            if let Some(ref geom) = f.geometry {
+                extract_valid_coords(geom, &mut coords);
+            }
             if coords.len() < 3 {
                 continue;
             }
-            let geo_coords: Vec<Coord<f64>> = coords
-                .into_iter()
-                .map(|c| Coord { x: c[0], y: c[1] })
-                .collect();
-            let mp = MultiPoint::new(geo_coords.into_iter().map(geo::Point::from).collect());
+            let mp = MultiPoint::new(
+                coords
+                    .into_iter()
+                    .map(|(x, y)| geo::Point::from(Coord { x, y }))
+                    .collect(),
+            );
             let hull: Polygon<f64> = mp.convex_hull();
-
             let ring: Vec<Vec<f64>> = hull.exterior().0.iter().map(|c| vec![c.x, c.y]).collect();
+            if ring.len() < 4 {
+                continue;
+            }
             let mut props = f.properties.clone().unwrap_or_else(Map::new);
             props.insert(
                 "hull_type".to_string(),
@@ -44,7 +51,9 @@ pub fn calculate_convex_hull(
     } else {
         let mut all_coords = Vec::new();
         for f in &fc.features {
-            all_coords.extend(extract_coords_from_feature(f));
+            if let Some(ref geom) = f.geometry {
+                extract_valid_coords(geom, &mut all_coords);
+            }
         }
 
         if all_coords.len() < 3 {
@@ -53,14 +62,22 @@ pub fn calculate_convex_hull(
             );
         }
 
-        let geo_coords: Vec<Coord<f64>> = all_coords
-            .into_iter()
-            .map(|c| Coord { x: c[0], y: c[1] })
-            .collect();
-        let mp = MultiPoint::new(geo_coords.into_iter().map(geo::Point::from).collect());
+        let mp = MultiPoint::new(
+            all_coords
+                .into_iter()
+                .map(|(x, y)| geo::Point::from(Coord { x, y }))
+                .collect(),
+        );
         let hull: Polygon<f64> = mp.convex_hull();
 
         let ring: Vec<Vec<f64>> = hull.exterior().0.iter().map(|c| vec![c.x, c.y]).collect();
+        if ring.len() < 4 {
+            return Err(
+                "Coordinates are collinear or identical; cannot form a non-degenerate convex hull"
+                    .to_string(),
+            );
+        }
+
         let mut props = Map::new();
         props.insert("name".to_string(), serde_json::json!("Layer Convex Hull"));
         props.insert(
@@ -111,31 +128,7 @@ pub fn extract_coords_from_feature(f: &Feature) -> Vec<Vec<f64>> {
 }
 
 pub fn extract_coords_from_geom(geom: &Geometry, coords: &mut Vec<Vec<f64>>) {
-    match &geom.value {
-        GeoValue::Point(c) => coords.push(c.clone()),
-        GeoValue::MultiPoint(pts) => coords.extend(pts.clone()),
-        GeoValue::LineString(pts) => coords.extend(pts.clone()),
-        GeoValue::MultiLineString(lines) => {
-            for l in lines {
-                coords.extend(l.clone());
-            }
-        }
-        GeoValue::Polygon(rings) => {
-            for r in rings {
-                coords.extend(r.clone());
-            }
-        }
-        GeoValue::MultiPolygon(polys) => {
-            for p in polys {
-                for r in p {
-                    coords.extend(r.clone());
-                }
-            }
-        }
-        GeoValue::GeometryCollection(geoms) => {
-            for g in geoms {
-                extract_coords_from_geom(g, coords);
-            }
-        }
-    }
+    let mut pairs = Vec::new();
+    extract_valid_coords(geom, &mut pairs);
+    coords.extend(pairs.into_iter().map(|(x, y)| vec![x, y]));
 }

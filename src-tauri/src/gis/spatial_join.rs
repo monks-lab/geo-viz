@@ -1,19 +1,12 @@
-//! Spatial join: attach attributes from a target layer to source features
-//! based on geometric containment (target polygons) or nearest-vertex
-//! proximity fallback.
+//! R-tree accelerated spatial join using true `geo::Intersects` predicates.
 
-use crate::gis::spatial_query::point_in_polygon;
+use crate::gis::validate::{geojson_to_geo, rings_to_geo_polygon, IndexedBox};
+use geo::{BoundingRect, Geometry as GeoGeom, Intersects, Polygon as GeoPoly};
 use geojson::{Feature, FeatureCollection, Value as GeoValue};
+use rayon::prelude::*;
+use rstar::{RTree, AABB};
 use serde_json::{Map, Value as JsonValue};
 
-/// One target polygon with the attributes of its source feature.
-type TargetPolygon = (Vec<Vec<Vec<f64>>>, Option<Map<String, JsonValue>>);
-
-/// For every source feature, find matching target features:
-/// - point sources: containment inside any target polygon
-/// - other sources: representative-vertex containment (documented approximation)
-///
-/// Joined fields are prefixed `sj_`; a `sj_join_count` records match cardinality.
 pub fn run_spatial_join(
     source_fc: &FeatureCollection,
     target_fc: &FeatureCollection,
@@ -22,74 +15,123 @@ pub fn run_spatial_join(
         return Err("source layer is empty".into());
     }
 
-    // Pre-extract target polygons + properties (one entry per polygon).
-    let mut targets: Vec<TargetPolygon> = Vec::new();
+    let mut target_polys: Vec<(GeoPoly<f64>, Map<String, JsonValue>)> = Vec::new();
     for t in &target_fc.features {
         let Some(geom) = &t.geometry else { continue };
+        let props = t.properties.clone().unwrap_or_default();
         match &geom.value {
-            GeoValue::Polygon(rings) => targets.push((rings.clone(), t.properties.clone())),
+            GeoValue::Polygon(rings) => {
+                if let Some(p) = rings_to_geo_polygon(rings) {
+                    target_polys.push((p, props));
+                }
+            }
             GeoValue::MultiPolygon(polys) => {
                 for rings in polys {
-                    targets.push((rings.clone(), t.properties.clone()));
+                    if let Some(p) = rings_to_geo_polygon(rings) {
+                        target_polys.push((p, props.clone()));
+                    }
                 }
             }
             _ => continue,
         }
     }
 
-    if targets.is_empty() {
+    if target_polys.is_empty() {
         return Err("target layer contains no polygon geometry".into());
     }
 
     let mut joined_fields: Vec<String> = Vec::new();
-    for (_, props) in &targets {
-        if let Some(p) = props {
-            for key in p.keys() {
-                if !joined_fields.iter().any(|f| f == key) {
-                    joined_fields.push(key.clone());
-                }
+    for (_, props) in &target_polys {
+        for key in props.keys() {
+            if !joined_fields.iter().any(|f| f == key) {
+                joined_fields.push(key.clone());
             }
         }
     }
     joined_fields.sort();
 
-    let mut out = Vec::new();
-    for feature in &source_fc.features {
-        let mut new_feature = feature.clone();
-        let props = new_feature.properties.get_or_insert_with(Map::new);
+    let rtree: RTree<IndexedBox> = RTree::bulk_load(
+        target_polys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (p, _))| {
+                let r = p.bounding_rect()?;
+                Some(IndexedBox::from_corners(
+                    [r.min().x, r.min().y],
+                    [r.max().x, r.max().y],
+                    i,
+                ))
+            })
+            .collect(),
+    );
 
-        // Representative vertices of the source geometry.
-        let vertices = representative_vertices(feature);
+    let out: Vec<Feature> = source_fc
+        .features
+        .par_iter()
+        .map(|feature| {
+            let mut new_feature = feature.clone();
+            let props = new_feature.properties.get_or_insert_with(Map::new);
 
-        let mut matched_props: Vec<&Map<String, JsonValue>> = Vec::new();
-        for (poly_rings, tprops) in &targets {
-            let contained = vertices
-                .iter()
-                .any(|(x, y)| point_in_polygon(&[*x, *y], poly_rings));
-            if contained {
-                if let Some(p) = tprops {
-                    matched_props.push(p);
-                }
+            let matched_indices: Vec<usize> = feature
+                .geometry
+                .as_ref()
+                .and_then(geojson_to_geo)
+                .and_then(|src_geo| {
+                    let rect = src_geo.bounding_rect()?;
+                    let env = AABB::from_corners(
+                        [rect.min().x, rect.min().y],
+                        [rect.max().x, rect.max().y],
+                    );
+                    let hits: Vec<usize> = rtree
+                        .locate_in_envelope_intersecting(env)
+                        .filter(|cand| {
+                            let target_geom = GeoGeom::Polygon(target_polys[cand.index].0.clone());
+                            src_geo.intersects(&target_geom)
+                        })
+                        .map(|cand| cand.index)
+                        .collect();
+                    Some(hits)
+                })
+                .unwrap_or_default();
+
+            props.insert(
+                "sj_join_count".into(),
+                JsonValue::from(matched_indices.len()),
+            );
+
+            for field in &joined_fields {
+                let value = if matched_indices.is_empty() {
+                    JsonValue::Null
+                } else if matched_indices.len() == 1 {
+                    target_polys[matched_indices[0]]
+                        .1
+                        .get(field)
+                        .cloned()
+                        .unwrap_or(JsonValue::Null)
+                } else {
+                    // Aggregate numeric matches by mean, or return first non-null for strings
+                    let nums: Vec<f64> = matched_indices
+                        .iter()
+                        .filter_map(|&idx| target_polys[idx].1.get(field)?.as_f64())
+                        .filter(|v| v.is_finite())
+                        .collect();
+                    if !nums.is_empty() && nums.len() == matched_indices.len() {
+                        let mean = nums.iter().sum::<f64>() / nums.len() as f64;
+                        serde_json::json!((mean * 1000.0).round() / 1000.0)
+                    } else {
+                        matched_indices
+                            .iter()
+                            .filter_map(|&idx| target_polys[idx].1.get(field).cloned())
+                            .find(|v| !v.is_null())
+                            .unwrap_or(JsonValue::Null)
+                    }
+                };
+                props.insert(format!("sj_{field}"), value);
             }
-        }
 
-        props.insert("sj_join_count".into(), JsonValue::from(matched_props.len()));
-        for field in &joined_fields {
-            let value = if matched_props.len() == 1 {
-                matched_props[0]
-                    .get(field)
-                    .cloned()
-                    .unwrap_or(JsonValue::Null)
-            } else if matched_props.is_empty() {
-                JsonValue::Null
-            } else {
-                JsonValue::String(format!("{} matches", matched_props.len()))
-            };
-            props.insert(format!("sj_{field}"), value);
-        }
-
-        out.push(new_feature);
-    }
+            new_feature
+        })
+        .collect();
 
     let joined_count = out
         .iter()
@@ -106,9 +148,10 @@ pub fn run_spatial_join(
     let summary = serde_json::json!({
         "source_features": source_fc.features.len(),
         "joined_features": joined_count,
-        "unmatched_features": source_fc.features.len() - joined_count,
+        "unmatched_features": source_fc.features.len().saturating_sub(joined_count),
         "joined_fields": joined_fields,
     });
+
     Ok((
         FeatureCollection {
             bbox: None,
@@ -117,23 +160,4 @@ pub fn run_spatial_join(
         },
         summary,
     ))
-}
-
-fn representative_vertices(feature: &Feature) -> Vec<(f64, f64)> {
-    match feature.geometry.as_ref().map(|g| &g.value) {
-        Some(GeoValue::Point(c)) => vec![(c[0], c[1])],
-        Some(GeoValue::MultiPoint(pts)) => pts.iter().map(|c| (c[0], c[1])).collect(),
-        Some(GeoValue::LineString(l)) => l.iter().map(|c| (c[0], c[1])).collect(),
-        Some(GeoValue::MultiLineString(ls)) => ls.iter().flatten().map(|c| (c[0], c[1])).collect(),
-        Some(GeoValue::Polygon(rings)) => rings
-            .first()
-            .map(|r| r.iter().take(32).map(|c| (c[0], c[1])).collect())
-            .unwrap_or_default(),
-        Some(GeoValue::MultiPolygon(polys)) => polys
-            .iter()
-            .filter_map(|p| p.first())
-            .flat_map(|r| r.iter().take(16).map(|c| (c[0], c[1])))
-            .collect(),
-        _ => Vec::new(),
-    }
 }

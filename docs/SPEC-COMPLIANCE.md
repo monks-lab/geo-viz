@@ -1,107 +1,96 @@
 # GIS Specification Compliance Matrix
 
-Status of GeoViz against the *Technical Specification: Upgrading geo-viz to a
-Comprehensive Offline Geospatial Information System* (see
-`GIS Clone Specification Sheet.md`). Everything listed as **implemented**
-runs fully offline, is covered by unit tests, and is reachable from the
-Spatial Calculations workspace.
+Status of **GeoViz v4.0.0** against the *Technical Specification: Upgrading geo-viz to a Comprehensive Offline Geospatial Information System* (see `GIS Clone Specification Sheet.md`). Everything listed as **Implemented** runs 100% offline in pure Rust, is covered by automated unit/integration tests, and is reachable from the UI.
 
 ## Geoprocessing & Analytical Engine
 
 | Spec area | Requirement | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| Proximity | Geodesic buffer | Implemented | `gis/buffer.rs`, spherical approximation |
-| Overlay | Intersect / Erase / Sym-diff / Clip | Implemented | `gis/overlay.rs`, `geo::BooleanOps` (sweep-line backed) |
-| Extraction | Select by location / Clip | Implemented | `gis/spatial_query.rs` |
-| Attribution | Spatial join | Implemented | `gis/spatial_join.rs` |
-| Indexing | R-tree spatial index | Partial | bbox pre-filtering + pairwise checks; R-tree on roadmap for 100k+ feature overlays |
+| Proximity | Geodesic buffer | Implemented | `gis/buffer.rs` — true outward polygon/line buffer preserving holes |
+| Overlay | Intersect / Erase / Sym-diff / Clip / Dissolve | Implemented | `gis/overlay.rs` — `geo::BooleanOps` + cascaded union & line clipping |
+| Extraction | Select by location / Clip | Implemented | `gis/spatial_query.rs` — exact `geo` predicates (`intersects`, `within`, `contains`, `disjoint`) |
+| Attribution | Spatial join | Implemented | `gis/spatial_join.rs` — `rstar`-accelerated attribute transfer |
+| Indexing | R-tree spatial index & parallel execution | Implemented | `rstar 0.14` + `rayon 1.12` + `tokio::task::spawn_blocking` across queries, joins, Kriging, networks, and `gis/spatial_search.rs` (radius & k-NN) |
 | Measuring distributions | Mean / Median center | Implemented | `gis/spatial_statistics.rs` (Weiszfeld median) |
-| Measuring distributions | Linear directional mean | Implemented | compass bearing, length-weighted |
-| Pattern analysis | Global Moran's I | Implemented | inverse-distance weights, z/p values |
-| Pattern analysis | Getis-Ord Gi* hot spots | Implemented | fixed-band weights (adaptive 3× NN), 95/99% classes |
-| Modeling relationships | OLS regression | Implemented | ≤6 regressors, R²/adj-R²/AIC, residual layer |
-| Modeling relationships | Geographically Weighted Regression | Roadmap | requires local-kernel solver suite |
-| Interpolation | IDW | Implemented | `gis/geostatistics.rs`, power/neighbor controls |
-| Interpolation | Ordinary Kriging | Implemented | spherical/exponential/gaussian variograms, coarse autofit, prediction + standard error |
+| Measuring distributions | Linear directional mean | Implemented | Compass bearing, length-weighted |
+| Pattern analysis | Global Moran's I | Implemented | Exact Cliff & Ord `S0/S1/S2/b2` randomization variance, z/p values |
+| Pattern analysis | Getis-Ord Gi* hot spots | Implemented | Fixed-band weights (adaptive 3× NN), 95/99% significance classes |
+| Modeling relationships | OLS regression | Implemented | ≤6 regressors, fault-tolerant rows, R²/adj-R²/AIC, residual layer |
+| Modeling relationships | Geographically Weighted Regression | Roadmap | Requires local-kernel solver suite |
+| Interpolation | IDW | Implemented | `gis/geostatistics.rs` — `rstar` + `rayon`, power/neighbor controls |
+| Interpolation | Ordinary Kriging | Implemented | Spherical/exponential/gaussian variogram autofit, prediction + standard error |
 | Interpolation | Universal / Empirical Bayesian Kriging | Roadmap | EBK needs semivariogram simulation ensemble |
-| Network | Graph construction w/ endpoint snapping | Implemented | `gis/network.rs`, ~100 m snap tolerance |
-| Network | Dijkstra & A* shortest path | Implemented | haversine heuristic for A* |
-| Network | Service area / isochrone | Implemented | reachable edges + hull polygon |
+| Network | Graph construction w/ endpoint snapping | Implemented | `gis/network.rs` — full `(u, v)` dedup, `rstar` nearest-node snapping |
+| Network | Dijkstra & A* shortest path | Implemented | Snapped haversine heuristic for A* |
+| Network | Service area / isochrone | Implemented | Reachable edges + hull polygon |
 | Network | OD cost matrix | Implemented | ≤10,000 pairs |
-| Network | Turn penalties / one-way direction / location-allocation | Roadmap | requires directed-edge data model |
-| Topology | Must not overlap (+ fix hints) | Implemented | `gis/topology.rs` |
-| Topology | Must not have dangles (+ trim/extend hints) | Implemented | endpoint identity at 1e-7° |
-| Topology | Must be covered by | Implemented | representative-point ray-cast containment |
-| Topology | Must not have gaps | Roadmap | needs robust planar union coverage test |
-| Topology | Error Inspector UI | Implemented | violations render as a map layer with `suggested_fix` attributes |
+| Network | Turn penalties / one-way direction / location-allocation | Roadmap | Requires directed-edge data model |
+| Topology | Must not overlap (+ fix hints) | Implemented | `gis/topology.rs` — geodesic overlap area |
+| Topology | Must not have dangles (+ trim/extend hints) | Implemented | Endpoint identity at 1e-7° |
+| Topology | Must be covered by | Implemented | Full `.all()` coverage predicate |
+| Topology | Must not have gaps | Roadmap | Needs robust planar union coverage test |
+| Topology | Error Inspector UI | Implemented | Violations render as a map layer with `suggested_fix` attributes |
 
-## Spatial Analyst (Raster)
+## Spatial Analyst (Raster & 3D Terrain)
 
 | Spec area | Requirement | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| Ingestion | GeoTIFF (uncompressed, single-band, strip) | Implemented | `gis/raster.rs`; LZW/Deflate/tiled rasters rejected with a clear error |
-| Surface analysis | Slope (Horn) | Implemented | |
-| Surface analysis | Aspect | Implemented | |
-| Surface analysis | Hillshade (Lambertian, azimuth/altitude) | Implemented | |
-| Map algebra | Raster calculator | Implemented | recursive-descent parser: `+ - * /`, `sqrt/log/abs/min/max`, two rasters (`a`, `b`) |
-| Hydrology | D8 flow direction | Implemented | ESRI powers-of-two codes |
-| Hydrology | Flow accumulation | Implemented | descending-elevation routing |
-| Hydrology | Watershed delineation / pour points | Roadmap | builds on the D8 primitives |
-| Zonal statistics | Mean/median/min/max/std/majority/count | Implemented | polygon zones × raster |
-| Viewshed | Line of sight | Implemented | Bresenham rays, observer height |
-| Block-based out-of-core processing | Streaming windows | Roadmap | grids are held in memory (f64) today |
-| NetCDF / HDF5 / HFA drivers | Scientific raster formats | Roadmap | requires additional pure-Rust decoders |
+| Ingestion | GeoTIFF (uncompressed, compressed LZW/Deflate, tiled) | Implemented | `gis/raster.rs` via pure-Rust `tiff 0.11`, big-endian, `GDAL_NODATA`, dimension guards |
+| Surface analysis | Slope (3×3 Horn) & Aspect | Implemented | `cos(lat.to_radians())` cell meters, downhill orientation (`flat = -1`) |
+| Surface analysis | Hillshade (Lambertian, azimuth/altitude) | Implemented | Configurable illumination geometry |
+| Surface analysis | Contours & Elevation Profile | Implemented | Marching Squares contour extraction (`generate_contours`) + transect profiles (`extract_elevation_profile`) |
+| 3D Visualization | 3D DEM terrain & vector extrusion | Implemented | `gis/mesh3d.rs` local-origin meters-rebased meshes rendered in lazy-loaded Three.js viewport |
+| Map algebra | Raster calculator | Implemented | AST recursive-descent parser with depth guard: `+ - * /`, `sqrt/log/abs/min/max`, two rasters (`a`, `b`) |
+| Hydrology | D8 flow direction & accumulation | Implemented | Single-pass ESRI powers-of-two flow direction + descending-elevation accumulation |
+| Hydrology | Watershed delineation / pour points | Roadmap | Builds on the D8 primitives |
+| Zonal statistics | Mean/median/min/max/std/majority/count | Implemented | Polygon & MultiPolygon zones × raster |
+| Viewshed | Line of sight | Implemented | `cos(lat)`-corrected Bresenham rays, observer height |
+| Block-based out-of-core processing | Streaming windows | Roadmap | Grids are held in memory (`f64`) with strict dimension bounds today |
+| NetCDF / HDF5 / HFA drivers | Scientific raster formats | Roadmap | Requires additional pure-Rust decoders |
 
 ## Data Management & Interoperability
 
 | Spec area | Requirement | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| Vector formats | GeoJSON, Shapefile (+zip), KML/KMZ, GPX | Implemented | |
-| Vector formats | GeoPackage (.gpkg) | Implemented | built-in GPKG/WKB decoder |
+| Vector formats | GeoJSON, Shapefile (+zip), KML/KMZ, GPX | Implemented | Hardened parsers with payload/ZIP/recursion bounds (`gis/validate.rs`) |
+| Vector formats | GeoPackage (.gpkg) | Implemented | Built-in GPKG/EWKB (incl. SRID) decoder, view rejection |
+| Vector formats | Format Converter (GeoJSON ⇄ WKT ⇄ CSV ⇄ KML ⇄ GPX) | Implemented | `gis/format_convert.rs` wired via `convert_format` & `export_dataset` |
 | Vector formats | OpenFileGDB (.gdb directory) | Roadmap | |
-| Raster formats | GeoTIFF | Implemented | see limits above |
-| Embedded DB | SQLite (spatial SQL via SQL console) | Implemented | `execute_sql_query` |
-| Embedded DB | DuckDB + Spatial / SpatiaLite | Roadmap | SQLite covers storage + attribute SQL today |
-| Table join | CSV ↔ layer by key | Implemented | `gis/table_join.rs`, quoted-CSV parser |
-| Attribute table | Row virtualization | Implemented | Blazor `<Virtualize>` |
-| Attribute table | Map ↔ table bidirectional selection | Implemented | feature click highlights + reveals the table row; row click zooms to feature |
-| CRS | On-the-fly reprojection (PROJ) | Partial | display is Web Mercator (Leaflet-native); WGS84 data path; full PROJ parity on roadmap |
+| Raster formats | GeoTIFF | Implemented | Uncompressed & compressed/tiled via `tiff 0.11` |
+| Embedded DB | SQLite (WAL + read-only SQL console + Settings) | Implemented | Dedicated read-only pool (`read_only(true)` + `PRAGMA query_only = ON`), single-statement guard, 5,000-row cap, 5s timeout, v4 migrations |
+| Embedded DB | DuckDB + Spatial / SpatiaLite | Roadmap | SQLite covers storage, settings, and attribute SQL today |
+| Table join | CSV ↔ layer by key | Implemented | `gis/table_join.rs` — quoted-CSV parser, BOM stripping, key validation |
+| Attribute table | Server-side querying, virtualization & inline editing | Implemented | Rust `gis/attribute_engine.rs` (numeric-safe sort, search, pagination, column stats, edits) + `@tanstack/react-virtual` |
+| Attribute table | Map ↔ table bidirectional selection | Implemented | Feature click highlights + reveals row; row click zooms to feature |
+| CRS | Coordinate reprojection | Implemented | `gis/reproject.rs` via pure-Rust `proj4rs` (WGS84, Web Mercator, UTM, EPSG/PROJ) |
 
-## Cartography
+## Cartography & User Experience
 
 | Spec area | Requirement | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| Renderers | Categorized / graduated colors | Implemented | equal-interval & quantile class breaks |
-| Renderers | Proportional symbols | Partial | point-radius styling is manual, not field-driven (roadmap) |
-| Blending | 13 QGIS blending modes | Implemented | compositor-executed (`mix-blend-mode` on dedicated layer panes) |
-| Heatmap | Dynamic density surface | Roadmap | needs canvas/WebGL overlay pass |
-| Point displacement / clustering | Overlap handling | Roadmap | |
-| Labeling | Attribute labels | Implemented | permanent tooltips w/ per-layer field |
+| Renderers | Categorized & graduated symbology | Implemented | Equal Interval, Quantile, Jenks Natural Breaks, Standard Deviation, Categorical + 9 color ramps + live legend |
+| Renderers | Proportional symbols | Partial | Point-radius styling is manual; field-driven scaling on roadmap |
+| Blending & Ordering | 16 compositor blend modes + Z-order | Implemented | Dedicated Leaflet panes with z-index persistence (`reorder_layers`) & pane cleanup |
+| Basemaps | Online tiles + zero-network offline basemap | Implemented | Dark, Light, OSM, Satellite, Topo + built-in **Offline Grid** graticule |
+| Comparison | Swipe / Compare curtain | Implemented | Split-screen layer/basemap comparator (`CompareCurtain`) |
+| Labeling | Attribute labels | Implemented | XSS-escaped permanent tooltips with per-layer field |
 | Labeling | Curved text, conflict resolution, halos | Roadmap | |
+| Heatmap | Dynamic density surface | Roadmap | Needs canvas/WebGL overlay pass |
 | Layout | Print composer / atlas generation | Roadmap | |
 
 ## Extensibility & Automation
 
 | Spec area | Requirement | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| Scripting | Python API (arcpy-style) | Roadmap | requires an embedded interpreter; the IPC surface (`invoke` commands) is the current automation seam |
-| Model builder | Visual DAG execution | Roadmap | the calculation-history audit log is the execution-record foundation |
+| Scripting | Python API (arcpy-style) | Roadmap | The 77-command `snake_case` IPC surface is the automation seam |
+| Model builder | Visual DAG execution | Roadmap | Calculation history audit log provides the execution-record foundation |
 | Plugins | Python/WASM drop-ins | Roadmap | |
 
-## Architecture Notes (deliberate divergences)
+## Architecture Notes (Deliberate Pure-Rust Boundaries)
 
-The specification prescribes a React + GDAL/GEOS/PROJ C++ FFI + Apache Arrow
-stack. GeoViz keeps its existing, tested architecture and diverges where the
-prescription conflicts with the offline-first, dependency-free build:
+GeoViz v4 adopts **React 19 + TypeScript + Vite** for the UI while intentionally maintaining a **100% pure-Rust, zero-FFI backend** so desktop installers remain ~20 MB, offline-first, and reproducible across Windows, macOS (`universal-apple-darwin`), and Linux:
 
-- **Geometry engine**: pure-Rust `geo` crate (Cheatleum/GEOS-compatible
-  algorithms) instead of C++ GEOS FFI — no system libraries required.
-- **IPC**: GeoJSON over Tauri IPC instead of Apache Arrow buffers — the
-  frontend is Blazor WASM (not React), and datasets are already
-  signature-diffed and cached; Arrow becomes worthwhile only above ~1M
-  vertices.
-- **Rendering**: Leaflet (vendored, SVG) instead of WebGL2/WebGPU — blending
-  modes and labels are compositor/shader-assisted via CSS panes today.
-
-These are performance-motivated upgrades tracked on the roadmap, not
-functional gaps: every analytical capability above executes offline.
+- **Geometry, Indexing & Projection**: Pure-Rust `geo`, `rstar`, `rayon`, `proj4rs`, and `tiff` instead of C++ GDAL/GEOS/PROJ FFI — zero external native shared libraries required.
+- **Zero-bloat crate policy**: Crates like `blaze` (GPU/OpenCL driver FFI breaking universal macOS/headless Linux builds) and `rig-core` (cloud-LLM orchestration) are deliberately excluded to protect the offline privacy contract and 0-vulnerability `cargo audit` baseline.
+- **2D & 3D Rendering**: Leaflet (`preferCanvas: true`) handles high-contrast 2D cartography with 16 blend modes and zero-WebGL resilience; Three.js is strictly lazy-loaded for the dedicated 3D Terrain & Extrusion viewport fed by meters-rebased Rust meshes.
+- **IPC**: Strongly typed `snake_case` JSON over Tauri IPC (with server-side pagination/filtering in Rust) instead of Apache Arrow buffers; Arrow becomes worthwhile only above ~1M vertices per interactive frame.

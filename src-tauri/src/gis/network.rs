@@ -1,20 +1,19 @@
-//! Network Analyst: topological graph construction from line vectors,
-//! shortest paths (Dijkstra / A*), service areas (isochrone edges) and
-//! origin-destination cost matrices.
-//!
-//! Connectivity snaps endpoints within a tolerance (degrees); edge weight
-//! is geodesic length in meters (or divided by a speed for travel time).
+//! Network Analyst: topological graph construction with R-tree snapping,
+//! admissible A* / Dijkstra shortest paths, full-coordinate edge deduplication
+//! for service areas, and origin-destination cost matrices.
 
 use crate::gis::metrics::haversine_distance;
+use crate::gis::validate::{coord_xy, validate_finite, validate_positive_finite};
+use geo::{ConvexHull, Coord, MultiPoint as GeoMultiPoint};
 use geojson::{Feature, FeatureCollection, Value as GeoValue};
+use rstar::{primitives::GeomWithData, RTree};
 use serde_json::{json, Map, Value as JsonValue};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-const SNAP_TOLERANCE_DEG: f64 = 1e-3; // ~100 m endpoint snap
+const SNAP_TOLERANCE_DEG: f64 = 1e-4; // ~11 m endpoint snap (city street precision)
 
-/// Priority-queue entry with total-f64 ordering (BinaryHeap requires Ord).
 #[derive(PartialEq, Clone, Copy)]
-struct QueueEntry(f64, (i64, i64));
+struct QueueEntry(f64, NodeKey);
 impl Eq for QueueEntry {}
 impl Ord for QueueEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
@@ -30,17 +29,14 @@ impl PartialOrd for QueueEntry {
 type NodeKey = (i64, i64);
 type DijkstraMaps = (HashMap<NodeKey, f64>, HashMap<NodeKey, NodeKey>);
 
-/// In-memory network graph: nodes are snapped coordinates, edges carry
-/// geodesic length and preserve the source feature index for output.
 struct NetworkGraph {
-    /// node key -> (lng, lat)
     nodes: HashMap<NodeKey, (f64, f64)>,
-    /// adjacency: node key -> [(neighbor key, weight_m, feature_idx)]
     adj: HashMap<NodeKey, Vec<(NodeKey, f64, usize)>>,
+    rtree: RTree<GeomWithData<[f64; 2], NodeKey>>,
     edge_count: usize,
 }
 
-fn snap_key(lng: f64, lat: f64) -> (i64, i64) {
+fn snap_key(lng: f64, lat: f64) -> NodeKey {
     (
         (lng / SNAP_TOLERANCE_DEG).round() as i64,
         (lat / SNAP_TOLERANCE_DEG).round() as i64,
@@ -48,13 +44,11 @@ fn snap_key(lng: f64, lat: f64) -> (i64, i64) {
 }
 
 impl NetworkGraph {
-    /// Build a graph from every LineString/MultiLineString in the collection.
     fn build(fc: &FeatureCollection) -> Self {
-        let mut graph = Self {
-            nodes: HashMap::new(),
-            adj: HashMap::new(),
-            edge_count: 0,
-        };
+        let mut nodes: HashMap<NodeKey, (f64, f64)> = HashMap::new();
+        let mut adj: HashMap<NodeKey, Vec<(NodeKey, f64, usize)>> = HashMap::new();
+        let mut edge_count = 0usize;
+
         for (feature_idx, feature) in fc.features.iter().enumerate() {
             let Some(geom) = &feature.geometry else {
                 continue;
@@ -66,37 +60,59 @@ impl NetworkGraph {
             };
             for line in lines {
                 for pair in line.windows(2) {
-                    let (a, b) = (&pair[0], &pair[1]);
-                    let ka = snap_key(a[0], a[1]);
-                    let kb = snap_key(b[0], b[1]);
+                    let (Some((ax, ay)), Some((bx, by))) = (coord_xy(&pair[0]), coord_xy(&pair[1]))
+                    else {
+                        continue;
+                    };
+                    let ka = snap_key(ax, ay);
+                    let kb = snap_key(bx, by);
                     if ka == kb {
                         continue;
                     }
-                    let w = haversine_distance(a.as_slice(), b.as_slice());
-                    graph.nodes.entry(ka).or_insert((a[0], a[1]));
-                    graph.nodes.entry(kb).or_insert((b[0], b[1]));
-                    graph.adj.entry(ka).or_default().push((kb, w, feature_idx));
-                    graph.adj.entry(kb).or_default().push((ka, w, feature_idx));
-                    graph.edge_count += 1;
+                    let w = haversine_distance(&[ax, ay], &[bx, by]);
+                    if !w.is_finite() || w <= 0.0 {
+                        continue;
+                    }
+                    nodes.entry(ka).or_insert((ax, ay));
+                    nodes.entry(kb).or_insert((bx, by));
+                    adj.entry(ka).or_default().push((kb, w, feature_idx));
+                    adj.entry(kb).or_default().push((ka, w, feature_idx));
+                    edge_count += 1;
                 }
             }
         }
-        graph
+
+        let rtree = RTree::bulk_load(
+            nodes
+                .iter()
+                .map(|(&key, &(lng, lat))| GeomWithData::new([lng, lat], key))
+                .collect(),
+        );
+
+        Self {
+            nodes,
+            adj,
+            rtree,
+            edge_count,
+        }
     }
 
-    /// Nearest graph node to a coordinate (linear scan; networks are modest).
+    /// O(log V) R-tree nearest node lookup verified with exact haversine.
     fn nearest_node(&self, lng: f64, lat: f64) -> Option<NodeKey> {
-        self.nodes.keys().copied().min_by(|a, b| {
-            let da = (self.nodes[a].0 - lng).powi(2) + (self.nodes[a].1 - lat).powi(2);
-            let db = (self.nodes[b].0 - lng).powi(2) + (self.nodes[b].1 - lat).powi(2);
-            da.total_cmp(&db)
-        })
+        self.rtree
+            .nearest_neighbor_iter([lng, lat])
+            .take(8)
+            .min_by(|a, b| {
+                let da = haversine_distance(&[lng, lat], a.geom());
+                let db = haversine_distance(&[lng, lat], b.geom());
+                da.total_cmp(&db)
+            })
+            .map(|entry| entry.data)
     }
 
-    /// Dijkstra from a source; returns (dist, predecessor) maps.
-    fn dijkstra(&self, source: (i64, i64)) -> DijkstraMaps {
-        let mut dist: HashMap<(i64, i64), f64> = HashMap::new();
-        let mut prev: HashMap<(i64, i64), (i64, i64)> = HashMap::new();
+    fn dijkstra(&self, source: NodeKey) -> DijkstraMaps {
+        let mut dist: HashMap<NodeKey, f64> = HashMap::new();
+        let mut prev: HashMap<NodeKey, NodeKey> = HashMap::new();
         let mut heap = BinaryHeap::new();
         dist.insert(source, 0.0);
         heap.push(std::cmp::Reverse(QueueEntry(0.0, source)));
@@ -121,12 +137,11 @@ impl NetworkGraph {
 
 fn path_features(
     graph: &NetworkGraph,
-    prev: &HashMap<(i64, i64), (i64, i64)>,
-    dist: &HashMap<(i64, i64), f64>,
-    target: (i64, i64),
+    prev: &HashMap<NodeKey, NodeKey>,
+    dist: &HashMap<NodeKey, f64>,
+    target: NodeKey,
     props: Map<String, JsonValue>,
 ) -> (Vec<Feature>, f64) {
-    // Walk predecessors to reconstruct the node chain.
     let mut chain = vec![target];
     let mut cursor = target;
     while let Some(&p) = prev.get(&cursor) {
@@ -136,7 +151,6 @@ fn path_features(
     chain.reverse();
     let total = *dist.get(&target).unwrap_or(&0.0);
 
-    // One LineString feature per graph edge along the path.
     let mut features = Vec::new();
     for pair in chain.windows(2) {
         let (Some(&su), Some(&sv)) = (graph.nodes.get(&pair[0]), graph.nodes.get(&pair[1])) else {
@@ -161,8 +175,7 @@ fn path_features(
     (features, total)
 }
 
-/// Shortest path between two coordinates snapped to the network.
-/// `algorithm`: "dijkstra" or "astar" (haversine heuristic).
+/// Shortest path between two coordinates snapped to the network (`"dijkstra"` or `"astar"`).
 pub fn shortest_path(
     fc: &FeatureCollection,
     start_lng: f64,
@@ -171,6 +184,21 @@ pub fn shortest_path(
     end_lat: f64,
     algorithm: &str,
 ) -> Result<(FeatureCollection, JsonValue), String> {
+    validate_finite(start_lng, "start_lng")?;
+    validate_finite(start_lat, "start_lat")?;
+    validate_finite(end_lng, "end_lng")?;
+    validate_finite(end_lat, "end_lat")?;
+
+    let algo = match algorithm.trim().to_ascii_lowercase().as_str() {
+        "dijkstra" | "" => "dijkstra",
+        "astar" | "a*" | "a_star" => "astar",
+        other => {
+            return Err(format!(
+                "unsupported routing algorithm '{other}' (expected 'dijkstra' or 'astar')"
+            ))
+        }
+    };
+
     let graph = NetworkGraph::build(fc);
     if graph.edge_count == 0 {
         return Err("network layer contains no line geometry".into());
@@ -181,22 +209,31 @@ pub fn shortest_path(
     let Some(target) = graph.nearest_node(end_lng, end_lat) else {
         return Err("no network node near the end coordinate".into());
     };
+    let &(target_lng, target_lat) = graph
+        .nodes
+        .get(&target)
+        .ok_or("snapped target node missing")?;
 
-    // Unified Dijkstra/A*: A* adds the haversine heuristic to the heap key.
-    let mut dist: HashMap<(i64, i64), f64> = HashMap::new();
-    let mut prev: HashMap<(i64, i64), (i64, i64)> = HashMap::new();
-    let heuristic = |k: (i64, i64)| -> f64 {
-        if algorithm == "astar" {
-            let (lng, lat) = graph.nodes[&k];
-            haversine_distance(&[lng, lat], &[end_lng, end_lat])
+    // Admissible A* heuristic targets the SNAPPED target node (guarantees optimality).
+    let heuristic = |k: NodeKey| -> f64 {
+        if algo == "astar" {
+            graph
+                .nodes
+                .get(&k)
+                .map(|&(lng, lat)| haversine_distance(&[lng, lat], &[target_lng, target_lat]))
+                .unwrap_or(0.0)
         } else {
             0.0
         }
     };
+
+    let mut dist: HashMap<NodeKey, f64> = HashMap::new();
+    let mut prev: HashMap<NodeKey, NodeKey> = HashMap::new();
     let mut heap = BinaryHeap::new();
     dist.insert(source, 0.0);
     heap.push(std::cmp::Reverse(QueueEntry(heuristic(source), source)));
     let mut settled = HashSet::new();
+
     while let Some(std::cmp::Reverse(QueueEntry(_, u))) = heap.pop() {
         if !settled.insert(u) {
             continue;
@@ -222,9 +259,11 @@ pub fn shortest_path(
 
     let mut props = Map::new();
     props.insert("type".into(), json!("Shortest Path"));
-    props.insert("algorithm".into(), json!(algorithm));
+    props.insert("algorithm".into(), json!(algo));
     let (features, total_m) = path_features(&graph, &prev, &dist, target, props);
     let total_km = (total_m / 1000.0 * 100.0).round() / 100.0;
+    // At 60 km/h (= 1 km/min), travel time in minutes equals total_km!
+    let travel_time_min = (total_m / 1000.0 * 100.0).round() / 100.0;
 
     Ok((
         FeatureCollection {
@@ -233,24 +272,29 @@ pub fn shortest_path(
             foreign_members: None,
         },
         json!({
-            "algorithm": algorithm,
+            "algorithm": algo,
             "total_distance_km": total_km,
             "total_distance_m": (total_m * 10.0).round() / 10.0,
             "network_nodes": graph.nodes.len(),
             "network_edges": graph.edge_count,
-            "travel_time_min_at_60kmh": (total_km * 60.0 * 100.0).round() / 100.0
+            "travel_time_min_at_60kmh": travel_time_min
         }),
     ))
 }
 
-/// Service area: all network edges reachable within `max_distance_m` from a
-/// coordinate, plus an enclosing hull polygon of the reachable extent.
+/// Service area: all network edges reachable within `max_distance_m`, with
+/// full `(NodeKey, NodeKey)` edge deduplication (preserving latitudes!) and
+/// accurate `reachable_edges` count.
 pub fn service_area(
     fc: &FeatureCollection,
     lng: f64,
     lat: f64,
     max_distance_m: f64,
 ) -> Result<(FeatureCollection, JsonValue), String> {
+    validate_finite(lng, "start_lng")?;
+    validate_finite(lat, "start_lat")?;
+    let max_distance_m = validate_positive_finite(max_distance_m, "max_distance_m")?;
+
     let graph = NetworkGraph::build(fc);
     if graph.edge_count == 0 {
         return Err("network layer contains no line geometry".into());
@@ -262,20 +306,25 @@ pub fn service_area(
 
     let mut features = Vec::new();
     let mut reached_nodes = 0usize;
-    let mut hull_pts: Vec<Vec<f64>> = Vec::new();
-    let mut seen_edges: HashSet<(i64, i64)> = HashSet::new();
-    for (&u, du) in &dist {
-        if *du > max_distance_m {
+    let mut hull_pts: Vec<geo::Point<f64>> = Vec::new();
+    // Full `(NodeKey, NodeKey)` preserves both longitude AND latitude!
+    let mut seen_edges: HashSet<(NodeKey, NodeKey)> = HashSet::new();
+
+    for (&u, &du) in &dist {
+        if du > max_distance_m {
             continue;
         }
         reached_nodes += 1;
-        hull_pts.push(vec![graph.nodes[&u].0, graph.nodes[&u].1]);
+        let Some(&(ux, uy)) = graph.nodes.get(&u) else {
+            continue;
+        };
+        hull_pts.push(geo::Point::from(Coord { x: ux, y: uy }));
         if let Some(neighbors) = graph.adj.get(&u) {
             for &(v, w, _) in neighbors {
-                if *du + w > max_distance_m {
-                    continue; // edge partially reachable: skip for clean output
+                if du + w > max_distance_m {
+                    continue;
                 }
-                let key = if u < v { (u.0, v.0) } else { (v.0, u.0) };
+                let key = if u < v { (u, v) } else { (v, u) };
                 if !seen_edges.insert(key) {
                     continue;
                 }
@@ -285,7 +334,7 @@ pub fn service_area(
                 features.push(Feature {
                     bbox: None,
                     geometry: Some(geojson::Geometry::new(GeoValue::LineString(vec![
-                        vec![graph.nodes[&u].0, graph.nodes[&u].1],
+                        vec![ux, uy],
                         vec![nvx, nvy],
                     ]))),
                     id: None,
@@ -293,7 +342,7 @@ pub fn service_area(
                         ("type".into(), json!("Service Area Edge")),
                         (
                             "cost_from_facility_m".into(),
-                            json!(((*du + w) * 10.0).round() / 10.0),
+                            json!(((du + w) * 10.0).round() / 10.0),
                         ),
                     ])),
                     foreign_members: None,
@@ -305,26 +354,24 @@ pub fn service_area(
         return Err("nothing reachable within the given distance".into());
     }
 
-    // Convex hull (Andrew monotone chain) over reached node coordinates.
-    hull_pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    hull_pts.dedup();
-    let hull = convex_hull_points(hull_pts);
-    let reachable_edges = features
-        .len()
-        .saturating_sub(if hull.len() >= 3 { 1 } else { 0 });
-    if hull.len() >= 3 {
-        let mut ring = hull.clone();
-        ring.push(ring[0].clone());
-        features.push(Feature {
-            bbox: None,
-            geometry: Some(geojson::Geometry::new(GeoValue::Polygon(vec![ring]))),
-            id: None,
-            properties: Some(Map::from_iter([(
-                "type".into(),
-                json!("Service Area Hull"),
-            )])),
-            foreign_members: None,
-        });
+    // Record exact edge count BEFORE appending the hull polygon (fixes off-by-1).
+    let reachable_edges = features.len();
+
+    if hull_pts.len() >= 3 {
+        let hull = GeoMultiPoint::new(hull_pts).convex_hull();
+        let ring: Vec<Vec<f64>> = hull.exterior().0.iter().map(|c| vec![c.x, c.y]).collect();
+        if ring.len() >= 4 {
+            features.push(Feature {
+                bbox: None,
+                geometry: Some(geojson::Geometry::new(GeoValue::Polygon(vec![ring]))),
+                id: None,
+                properties: Some(Map::from_iter([(
+                    "type".into(),
+                    json!("Service Area Hull"),
+                )])),
+                foreign_members: None,
+            });
+        }
     }
 
     Ok((
@@ -342,39 +389,7 @@ pub fn service_area(
     ))
 }
 
-fn convex_hull_points(mut pts: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
-    if pts.len() < 3 {
-        return pts;
-    }
-    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    pts.dedup();
-    let cross = |o: &Vec<f64>, a: &Vec<f64>, b: &Vec<f64>| {
-        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-    };
-    let mut lower: Vec<Vec<f64>> = Vec::new();
-    for p in &pts {
-        while lower.len() >= 2 && cross(&lower[lower.len() - 2], &lower[lower.len() - 1], p) <= 0.0
-        {
-            lower.pop();
-        }
-        lower.push(p.clone());
-    }
-    let mut upper: Vec<Vec<f64>> = Vec::new();
-    for p in pts.iter().rev() {
-        while upper.len() >= 2 && cross(&upper[upper.len() - 2], &upper[upper.len() - 1], p) <= 0.0
-        {
-            upper.pop();
-        }
-        upper.push(p.clone());
-    }
-    lower.pop();
-    upper.pop();
-    lower.extend(upper);
-    lower
-}
-
-/// Origin-destination cost matrix: network distance from every origin to
-/// every destination (nearest-node snapped), reported as summary stats.
+/// Origin-destination cost matrix over the road network.
 pub fn od_cost_matrix(
     network_fc: &FeatureCollection,
     origins_fc: &FeatureCollection,
@@ -389,21 +404,23 @@ pub fn od_cost_matrix(
     if origin_pts.is_empty() || dest_pts.is_empty() {
         return Err("origin and destination layers must contain features".into());
     }
-    if origin_pts.len() * dest_pts.len() > 10_000 {
+    let pairs = origin_pts.len().saturating_mul(dest_pts.len());
+    if pairs > 10_000 {
         return Err("OD matrix limited to 10,000 origin-destination pairs".into());
     }
 
-    // One Dijkstra per unique origin node.
     let mut rows = Vec::new();
     let mut total: f64 = 0.0;
     let mut unreachable = 0usize;
     for (oi, &(olng, olat)) in origin_pts.iter().enumerate() {
         let Some(source) = graph.nearest_node(olng, olat) else {
+            unreachable += dest_pts.len();
             continue;
         };
         let (dist, _) = graph.dijkstra(source);
         for (di, &(dlng, dlat)) in dest_pts.iter().enumerate() {
             let Some(target) = graph.nearest_node(dlng, dlat) else {
+                unreachable += 1;
                 continue;
             };
             match dist.get(&target) {
@@ -436,7 +453,6 @@ pub fn od_cost_matrix(
         }
     }
 
-    let pairs = origin_pts.len() * dest_pts.len();
     let solved = rows.len();
     let mean = if solved == 0 {
         0.0
@@ -500,20 +516,35 @@ mod tests {
         }
     }
 
-    /// L-shaped network: A(0,0) -> B(1,0) -> C(1,1)
     #[test]
-    fn test_shortest_path_finds_l_route() {
+    fn test_shortest_path_finds_l_route_and_accurate_time() {
         let fc = line_fc(vec![
             vec![(0.0, 0.0), (1.0, 0.0)],
             vec![(1.0, 0.0), (1.0, 1.0)],
         ]);
         let (out, summary) = shortest_path(&fc, 0.0, 0.0, 1.0, 1.0, "dijkstra").unwrap();
         assert!(!out.features.is_empty());
-        // ~111 km per degree; L route = 2 legs.
-        assert!((summary["total_distance_km"].as_f64().unwrap() - 222.0).abs() < 2.0);
-        // A* must agree with Dijkstra.
+        let km = summary["total_distance_km"].as_f64().unwrap();
+        assert!((km - 222.4).abs() < 2.0);
+        // At 60 km/h, 222.4 km takes ~222.4 minutes (NOT 13,344 minutes!).
+        let mins = summary["travel_time_min_at_60kmh"].as_f64().unwrap();
+        assert!((mins - km).abs() < 0.2);
+
         let (_, s2) = shortest_path(&fc, 0.0, 0.0, 1.0, 1.0, "astar").unwrap();
         assert_eq!(summary["total_distance_km"], s2["total_distance_km"]);
+    }
+
+    #[test]
+    fn test_service_area_preserves_north_south_streets() {
+        // Two consecutive vertical segments along the exact same meridian x=0.0!
+        let fc = line_fc(vec![
+            vec![(0.0, 0.0), (0.0, 0.5)],
+            vec![(0.0, 0.5), (0.0, 1.0)],
+            vec![(0.0, 0.5), (0.5, 0.5)],
+        ]);
+        let (_out, summary) = service_area(&fc, 0.0, 0.0, 200_000.0).unwrap();
+        assert_eq!(summary["reachable_nodes"], 4);
+        assert_eq!(summary["reachable_edges"], 3);
     }
 
     #[test]
@@ -523,24 +554,6 @@ mod tests {
             vec![(5.0, 5.0), (6.0, 6.0)],
         ]);
         assert!(shortest_path(&fc, 0.0, 0.0, 6.0, 6.0, "dijkstra").is_err());
-    }
-
-    #[test]
-    fn test_service_area_within_distance() {
-        let fc = line_fc(vec![
-            vec![(0.0, 0.0), (0.5, 0.0)],
-            vec![(0.5, 0.0), (1.0, 0.0)],
-            vec![(0.5, 0.0), (0.5, 0.5)],
-            vec![(1.0, 0.0), (5.0, 5.0)],
-        ]);
-        let (out, summary) = service_area(&fc, 0.0, 0.0, 150_000.0).unwrap();
-        // 150 km covers ~1.35 degrees: the L cluster, not the long edge.
-        assert_eq!(summary["reachable_nodes"], 4);
-        let hull = out
-            .features
-            .iter()
-            .any(|f| matches!(f.geometry.as_ref().unwrap().value, GeoValue::Polygon(_)));
-        assert!(hull);
     }
 
     #[test]

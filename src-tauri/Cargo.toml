@@ -1,40 +1,63 @@
 [package]
 name = "geo-viz"
-version = "3.0.2"
-description = "A Tauri App"
-authors = ["you"]
+version = "4.0.0"
+description = "GeoViz Studio - Offline Spatial Analysis & 3D GIS Desktop Engine"
+authors = ["Miskatul Anwar"]
 edition = "2021"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
 [lib]
-# The `_lib` suffix may seem redundant but it is necessary
-# to make the lib name unique and wouldn't conflict with the bin name.
-# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+# The `_lib` suffix avoids bin/lib name collisions on Windows (cargo#8519).
 name = "geo_viz_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "geo-viz"
+path = "src/main.rs"
+
+[[bin]]
+name = "http_bridge"
+path = "src/bin/http_bridge.rs"
+required-features = ["http-bridge"]
+
+[features]
+default = []
+# Dev/test-only localhost HTTP bridge sharing 100% of geo_viz_lib::services.
+# Never compiled into shipping Tauri desktop releases.
+http-bridge = ["dep:axum", "dep:tower-http", "tokio/net", "tokio/signal"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] }
-tokio = { version = "1", features = ["full"] }
-geo = "0.28"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "fs", "sync", "time", "macros"] }
+geo = "0.34"
 geojson = "0.24"
-quick-xml = "0.37"
+rstar = "0.14"
+rayon = "1.12"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+jiff = "1.1"
+quick-xml = "0.42"
 uuid = { version = "1", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
-rand = "0.8"
+rand = "0.9"
 shapefile = "0.9.0"
-zip = "8.6.0"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 base64 = "0.23.1"
+tiff = "0.11"
+csv = "1.4"
+wkt = "0.15"
+proj4rs = "0.3"
+tempfile = "3.27"
 
+# Optional dev/test HTTP bridge dependencies (off by default)
+axum = { version = "0.8", optional = true }
+tower-http = { version = "0.7", features = ["fs", "limit", "cors"], optional = true }
 
-# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
 codegen-units = 1
 lto = true

@@ -29,10 +29,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup .NET SDK
-        uses: actions/setup-dotnet@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          dotnet-version: '8.0.x'
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install frontend dependencies
+        run: npm ci
 
       - name: Rust install (stable + targets)
         uses: dtolnay/rust-toolchain@stable
@@ -53,7 +57,7 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2.0.0" --locked
 
-      # beforeBuildCommand (tauri.conf.json) publishes the Blazor frontend.
+      # beforeBuildCommand (tauri.conf.json) builds the React + Vite frontend.
       # Linux uses build-linux.sh: it wraps cargo tauri build and adds a
       # CI-safe AppImage fallback (no FUSE required).
       - name: Build Tauri Application & Installers (Linux)

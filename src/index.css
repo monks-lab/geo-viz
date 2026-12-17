@@ -1,0 +1,446 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+:root,
+[data-theme="dark"] {
+  --background: #070708;
+  --foreground: #f4f4f5;
+  --card: #111114;
+  --card-foreground: #f4f4f5;
+  --surface-raised: #1a1a1f;
+  --surface-hover: #24242b;
+  --popover: #111114;
+  --popover-foreground: #f4f4f5;
+  --secondary: #1a1a1f;
+  --secondary-foreground: #e4e4e7;
+  --muted: #151519;
+  --muted-foreground: #a1a1aa;
+  --border: #2c2c34;
+  --border-strong: #42424e;
+  --input: #17171c;
+
+  /* Accent defaults (Ocean — WCAG AA+ >= 5.5:1 with #f8fafc) */
+  --primary: #0369a1;
+  --primary-hover: #075985;
+  --primary-foreground: #f8fafc;
+  --accent-glow: #38bdf8;
+  --accent-text: #38bdf8;
+  --accent-subtle: rgba(56, 189, 248, 0.14);
+  --ring: #38bdf8;
+
+  /* Semantic WCAG AA+ Dark */
+  --success: #34d399;
+  --success-bg: rgba(6, 78, 59, 0.45);
+  --warning: #fbbf24;
+  --warning-bg: rgba(120, 53, 15, 0.45);
+  --destructive: #f87171;
+  --destructive-foreground: #fef2f2;
+  --destructive-bg: rgba(127, 29, 29, 0.45);
+
+  /* Type scale (rem-based so font_scale works cleanly, 11px floor) */
+  --text-2xs: 0.6875rem;
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+
+  /* Density defaults (comfortable) */
+  --density-panel-pad: 0.875rem;
+  --density-card-pad: 0.75rem;
+  --density-row-py: 0.375rem;
+  --density-gap: 0.75rem;
+
+  --radius: 0.5rem;
+  --radius-sm: 0.375rem;
+  --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --background: #f2f1ec;
+  --foreground: #18181b;
+  --card: #f8f7f3;
+  --card-foreground: #18181b;
+  --surface-raised: #ffffff;
+  --surface-hover: #eae8e1;
+  --popover: #fbfaf7;
+  --popover-foreground: #18181b;
+  --secondary: #eae8e1;
+  --secondary-foreground: #27272a;
+  --muted: #e6e4dc;
+  --muted-foreground: #52525b;
+  --border: #d5d2c8;
+  --border-strong: #b8b4a8;
+  --input: #fbfaf7;
+
+  /* Accent defaults (Ocean) */
+  --primary: #0369a1;
+  --primary-hover: #075985;
+  --primary-foreground: #ffffff;
+  --accent-glow: #0284c7;
+  --accent-text: #0369a1;
+  --accent-subtle: rgba(2, 132, 199, 0.11);
+  --ring: #0284c7;
+
+  /* Semantic WCAG AA+ Light (verified >= 5.0:1 on #f2f1ec & #f8f7f3) */
+  --success: #047857;
+  --success-bg: #ecfdf5;
+  --warning: #92400e;
+  --warning-bg: #fffbeb;
+  --destructive: #b91c1c;
+  --destructive-foreground: #ffffff;
+  --destructive-bg: #fef2f2;
+
+  color-scheme: light;
+}
+
+/* Accent Presets — Dark (WCAG AA+ >= 5.3:1 on #f8fafc, consistent darker hover) */
+[data-theme="dark"][data-accent="emerald"] {
+  --primary: #047857;
+  --primary-hover: #065f46;
+  --primary-foreground: #f8fafc;
+  --accent-glow: #34d399;
+  --accent-text: #34d399;
+  --accent-subtle: rgba(52, 211, 153, 0.14);
+  --ring: #34d399;
+}
+[data-theme="dark"][data-accent="amber"] {
+  --primary: #b45309;
+  --primary-hover: #92400e;
+  --primary-foreground: #fffbeb;
+  --accent-glow: #fbbf24;
+  --accent-text: #fbbf24;
+  --accent-subtle: rgba(251, 191, 36, 0.14);
+  --ring: #fbbf24;
+}
+[data-theme="dark"][data-accent="violet"] {
+  --primary: #7c3aed;
+  --primary-hover: #6d28d9;
+  --primary-foreground: #f8fafc;
+  --accent-glow: #a78bfa;
+  --accent-text: #a78bfa;
+  --accent-subtle: rgba(167, 139, 250, 0.15);
+  --ring: #a78bfa;
+}
+
+/* Accent Presets — Light (AA-passing --accent-text on #f2f1ec & #f8f7f3) */
+[data-theme="light"][data-accent="emerald"] {
+  --primary: #047857;
+  --primary-hover: #065f46;
+  --primary-foreground: #ffffff;
+  --accent-glow: #059669;
+  --accent-text: #047857;
+  --accent-subtle: rgba(5, 150, 105, 0.11);
+  --ring: #059669;
+}
+[data-theme="light"][data-accent="amber"] {
+  --primary: #b45309;
+  --primary-hover: #92400e;
+  --primary-foreground: #ffffff;
+  --accent-glow: #d97706;
+  --accent-text: #92400e;
+  --accent-subtle: rgba(217, 119, 6, 0.12);
+  --ring: #d97706;
+}
+[data-theme="light"][data-accent="violet"] {
+  --primary: #6d28d9;
+  --primary-hover: #5b21b6;
+  --primary-foreground: #ffffff;
+  --accent-glow: #7c3aed;
+  --accent-text: #6d28d9;
+  --accent-subtle: rgba(124, 58, 237, 0.11);
+  --ring: #7c3aed;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-surface-raised: var(--surface-raised);
+  --color-surface-hover: var(--surface-hover);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent-subtle);
+  --color-accent-foreground: var(--accent-text);
+  --color-accent-glow: var(--accent-glow);
+  --color-accent-text: var(--accent-text);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-destructive-bg: var(--destructive-bg);
+  --color-success: var(--success);
+  --color-success-bg: var(--success-bg);
+  --color-warning: var(--warning);
+  --color-warning-bg: var(--warning-bg);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+  --text-2xs: var(--text-2xs);
+  --radius-sm: var(--radius-sm);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 4px);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 1px;
+  }
+}
+
+/* Compact UI Density */
+[data-density="compact"] {
+  --density-panel-pad: 0.5rem;
+  --density-card-pad: 0.5rem;
+  --density-row-py: 0.25rem;
+  --density-gap: 0.5rem;
+}
+
+[data-density="compact"] header[role="banner"] {
+  height: 2.5rem;
+  padding-inline: 0.625rem;
+}
+
+[data-density="compact"] .p-4 {
+  padding: 0.625rem;
+}
+
+[data-density="compact"] .p-3\.5 {
+  padding: 0.5rem;
+}
+
+[data-density="compact"] .p-3 {
+  padding: 0.5rem;
+}
+
+[data-density="compact"] .px-3\.5 {
+  padding-inline: 0.5rem;
+}
+
+[data-density="compact"] .py-2\.5 {
+  padding-block: 0.375rem;
+}
+
+[data-density="compact"] .py-2 {
+  padding-block: 0.25rem;
+}
+
+[data-density="compact"] .py-1\.5 {
+  padding-block: 0.1875rem;
+}
+
+[data-density="compact"] table td,
+[data-density="compact"] table th {
+  padding-top: 0.25rem;
+  padding-bottom: 0.25rem;
+}
+
+/* Reduced / disabled motion */
+[data-animations="off"] *,
+[data-animations="off"] *::before,
+[data-animations="off"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+
+[data-animations="reduced"] *,
+[data-animations="reduced"] *::before,
+[data-animations="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 80ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Custom sleek scrollbars */
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background-color: var(--border-strong);
+  border-radius: 9999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--muted-foreground);
+}
+
+/* Subtle Aceternity-style dot grid for empty/settings/converter canvases */
+.bg-dot-grid {
+  background-image: radial-gradient(var(--border-strong) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* Leaflet Cartographic Overrides */
+.leaflet-container {
+  background: var(--background) !important;
+  font-family: var(--font-sans) !important;
+}
+
+.leaflet-bottom.leaflet-right {
+  bottom: 34px !important;
+  right: 12px !important;
+}
+
+.leaflet-top.leaflet-right {
+  top: 56px !important;
+  right: 12px !important;
+}
+
+.leaflet-bar {
+  border: 1px solid var(--border-strong) !important;
+  border-radius: 8px !important;
+  overflow: hidden;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28) !important;
+}
+
+.leaflet-bar a {
+  background-color: var(--card) !important;
+  color: var(--foreground) !important;
+  border-bottom: 1px solid var(--border) !important;
+  width: 30px !important;
+  height: 30px !important;
+  line-height: 30px !important;
+  font-size: 14px !important;
+}
+
+.leaflet-bar a:hover {
+  background-color: var(--surface-hover) !important;
+  color: var(--accent-text) !important;
+}
+
+.leaflet-bar a:last-child {
+  border-bottom: none !important;
+}
+
+.leaflet-control-scale-line {
+  background-color: color-mix(in srgb, var(--card) 90%, transparent) !important;
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--border-strong) !important;
+  border-top: none !important;
+  color: var(--muted-foreground) !important;
+  font-family: var(--font-mono) !important;
+  font-size: var(--text-2xs) !important;
+  padding: 2px 6px !important;
+  border-radius: 0 0 4px 4px;
+}
+
+.geoviz-popup .leaflet-popup-content-wrapper {
+  background-color: var(--popover) !important;
+  color: var(--popover-foreground) !important;
+  border: 1px solid var(--border-strong) !important;
+  border-radius: 10px !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35) !important;
+  padding: 0 !important;
+}
+
+.geoviz-popup .leaflet-popup-content {
+  margin: 0 !important;
+  min-width: 190px;
+}
+
+.geoviz-popup .leaflet-popup-tip {
+  background-color: var(--popover) !important;
+  border: 1px solid var(--border-strong) !important;
+}
+
+.geoviz-popup .leaflet-popup-close-button {
+  color: var(--muted-foreground) !important;
+  top: 6px !important;
+  right: 6px !important;
+}
+
+.geoviz-popup-table {
+  max-height: 240px;
+  overflow-y: auto;
+  border-radius: 10px;
+}
+
+.geoviz-popup-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-xs);
+}
+
+.geoviz-popup-table th {
+  background-color: var(--surface-raised);
+  color: var(--muted-foreground);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.geoviz-popup-table td {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  color: var(--foreground);
+  vertical-align: top;
+  word-break: break-word;
+}
+
+.geoviz-popup-table tr:last-child td {
+  border-bottom: none;
+}
+
+.geoviz-feature-label {
+  background: color-mix(in srgb, var(--card) 92%, transparent) !important;
+  color: var(--foreground) !important;
+  border: 1px solid var(--border-strong) !important;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22) !important;
+  font-size: var(--text-2xs) !important;
+  font-weight: 600 !important;
+  font-family: var(--font-sans) !important;
+  padding: 1px 6px !important;
+  border-radius: 4px !important;
+}
+
+.geoviz-feature-label::before {
+  display: none !important;
+}

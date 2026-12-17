@@ -1,55 +1,78 @@
-//! GeoPackage (`.gpkg`) ingestion.
+//! Hardened GeoPackage (`.gpkg`) ingestion.
 //!
-//! GeoPackage is SQLite-based; we open the archive read-only through sqlx and
-//! decode the standard GPKG binary geometry blobs (header + plain WKB).
+//! Opens untrusted GeoPackage SQLite archives read-only in an auto-cleaned
+//! `tempfile::TempDir`, rejects malicious SQLite views, enforces query timeouts,
+//! and safely decodes GPKG + ISO/EWKB binary geometries (including SRID flag
+//! `0x2000_0000` and recursion depth limits).
 
-use super::parser::ParsedGeoData;
-use crate::gis::parser::parse_geojson_str;
-use geojson::{Feature, Geometry, Value as GeoValue};
+use super::parser::{analyze_feature_collection, ParsedGeoData};
+use super::validate::{
+    validate_payload_size, MAX_FEATURES, MAX_IMPORT_PAYLOAD_BYTES, MAX_RECURSION_DEPTH,
+};
+use geojson::{Feature, FeatureCollection, Geometry, Value as GeoValue};
 use serde_json::{Map, Value as JsonValue};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
-use sqlx::{Column, Row, TypeInfo};
-use std::str::FromStr;
-
-const MAX_FEATURES: usize = 250_000;
+use sqlx::{Column, Row, TypeInfo, ValueRef};
+use std::time::Duration;
 
 pub async fn parse_gpkg_bytes(bytes: &[u8]) -> Result<ParsedGeoData, String> {
-    // sqlx requires a file path; stage the payload in a temp directory.
-    let temp_dir = std::env::temp_dir().join(format!("geoviz_gpkg_{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
-    let db_path = temp_dir.join("data.gpkg");
-    std::fs::write(&db_path, bytes).map_err(|e| e.to_string())?;
+    validate_payload_size(bytes.len(), MAX_IMPORT_PAYLOAD_BYTES, "GeoPackage payload")?;
+    if bytes.len() < 16 || &bytes[0..16] != b"SQLite format 3\0" {
+        return Err("file does not have a valid SQLite / GeoPackage header".into());
+    }
+
+    // Stage into a TempDir on the blocking pool so async workers never block on disk I/O.
+    // `TempDir` automatically removes itself on drop (including panics and cancellations).
+    let owned = bytes.to_vec();
+    let (temp_dir, db_path) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let dir = tempfile::Builder::new()
+            .prefix("geoviz_gpkg_")
+            .tempdir()
+            .map_err(|e| format!("failed to allocate temp dir: {e}"))?;
+        let path = dir.path().join("data.gpkg");
+        std::fs::write(&path, &owned).map_err(|e| format!("failed to stage GeoPackage: {e}"))?;
+        Ok((dir, path))
+    })
+    .await
+    .map_err(|_| "GeoPackage staging task failed".to_string())??;
 
     let result = read_gpkg_feature_table(&db_path).await;
-
-    // Best-effort cleanup regardless of outcome.
-    let _ = std::fs::remove_dir_all(&temp_dir);
+    drop(temp_dir);
     result
 }
 
 async fn read_gpkg_feature_table(db_path: &std::path::Path) -> Result<ParsedGeoData, String> {
-    let options =
-        SqliteConnectOptions::from_str(&format!("sqlite://{}?mode=ro", db_path.to_string_lossy()))
-            .map_err(|e| format!("invalid gpkg connection string: {e}"))?
-            .read_only(true);
+    let options = SqliteConnectOptions::new()
+        .filename(db_path)
+        .read_only(true)
+        .pragma("query_only", "ON")
+        .busy_timeout(Duration::from_secs(5));
 
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
         .connect_with(options)
         .await
         .map_err(|e| format!("cannot open GeoPackage (not valid SQLite?): {e}"))?;
 
-    let tables: Vec<(String, String)> = sqlx::query_as(
-        r#"
-        SELECT c.table_name AS t, g.column_name AS gcol
-        FROM gpkg_contents c
-        JOIN gpkg_geometry_columns g ON g.table_name = c.table_name
-        WHERE c.data_type = 'features'
-        ORDER BY c.table_name
-        "#,
+    // Security: JOIN against sqlite_master WHERE type = 'table' to reject malicious
+    // SQLite VIEWs (which could embed infinite recursive CTE bombs).
+    let tables: Vec<(String, String)> = tokio::time::timeout(
+        Duration::from_secs(10),
+        sqlx::query_as(
+            r#"
+            SELECT c.table_name AS t, g.column_name AS gcol
+            FROM gpkg_contents c
+            JOIN gpkg_geometry_columns g ON g.table_name = c.table_name
+            JOIN sqlite_master m ON m.name = c.table_name AND m.type = 'table'
+            WHERE c.data_type = 'features'
+            ORDER BY c.table_name
+            "#,
+        )
+        .fetch_all(&pool),
     )
-    .fetch_all(&pool)
     .await
+    .map_err(|_| "GeoPackage metadata query timed out".to_string())?
     .map_err(|e| format!("not a valid GeoPackage (missing metadata tables): {e}"))?;
 
     let (table, geom_col) = tables
@@ -57,13 +80,22 @@ async fn read_gpkg_feature_table(db_path: &std::path::Path) -> Result<ParsedGeoD
         .cloned()
         .ok_or("GeoPackage contains no feature tables")?;
 
-    let rows = sqlx::query(&format!(
+    if table.contains('\0') {
+        pool.close().await;
+        return Err("GeoPackage table name contains invalid null byte".into());
+    }
+
+    let query_str = format!(
         r#"SELECT * FROM "{}" LIMIT {}"#,
         table.replace('"', "\"\""),
         MAX_FEATURES
-    ))
-    .fetch_all(&pool)
+    );
+    let rows = tokio::time::timeout(
+        Duration::from_secs(10),
+        sqlx::query(sqlx::AssertSqlSafe(query_str)).fetch_all(&pool),
+    )
     .await
+    .map_err(|_| "GeoPackage feature query timed out".to_string())?
     .map_err(|e| format!("failed to read feature table '{table}': {e}"))?;
 
     let mut features = Vec::with_capacity(rows.len());
@@ -77,7 +109,12 @@ async fn read_gpkg_feature_table(db_path: &std::path::Path) -> Result<ParsedGeoD
     if features.is_empty() {
         return Err("GeoPackage feature table contains no readable geometries".into());
     }
-    finish(features)
+
+    analyze_feature_collection(FeatureCollection {
+        bbox: None,
+        features,
+        foreign_members: None,
+    })
 }
 
 fn row_to_feature(row: &SqliteRow, geom_col: &str) -> Option<Feature> {
@@ -89,12 +126,14 @@ fn row_to_feature(row: &SqliteRow, geom_col: &str) -> Option<Feature> {
         if name == geom_col {
             let blob: Option<Vec<u8>> = row.try_get(i).ok();
             if let Some(blob) = blob {
-                geometry = decode_gpkg_blob(&blob)
-                    .map(Geometry::new)
-                    .map_err(|e| e.to_string())
-                    .ok();
+                geometry = decode_gpkg_blob(&blob).map(Geometry::new).ok();
             }
             continue;
+        }
+        if let Ok(raw) = row.try_get_raw(i) {
+            if raw.is_null() {
+                continue;
+            }
         }
         match col.type_info().name() {
             "INTEGER" => {
@@ -104,7 +143,14 @@ fn row_to_feature(row: &SqliteRow, geom_col: &str) -> Option<Feature> {
             }
             "REAL" => {
                 if let Ok(v) = row.try_get::<f64, _>(i) {
-                    properties.insert(name.to_string(), JsonValue::from(v));
+                    if v.is_finite() {
+                        properties.insert(name.to_string(), JsonValue::from(v));
+                    }
+                }
+            }
+            "BOOLEAN" => {
+                if let Ok(v) = row.try_get::<bool, _>(i) {
+                    properties.insert(name.to_string(), JsonValue::Bool(v));
                 }
             }
             "TEXT" => {
@@ -112,31 +158,33 @@ fn row_to_feature(row: &SqliteRow, geom_col: &str) -> Option<Feature> {
                     properties.insert(name.to_string(), JsonValue::String(v));
                 }
             }
-            _ => {}
+            _ => {
+                if let Ok(v) = row.try_get::<i64, _>(i) {
+                    properties.insert(name.to_string(), JsonValue::from(v));
+                } else if let Ok(v) = row.try_get::<f64, _>(i) {
+                    if v.is_finite() {
+                        properties.insert(name.to_string(), JsonValue::from(v));
+                    }
+                } else if let Ok(v) = row.try_get::<String, _>(i) {
+                    properties.insert(name.to_string(), JsonValue::String(v));
+                }
+            }
         }
     }
 
+    // Require a decoded geometry so corrupted blobs do not pollute the dataset.
+    let geometry = geometry?;
     Some(Feature {
         bbox: None,
-        geometry,
+        geometry: Some(geometry),
         id: None,
         properties: Some(properties),
         foreign_members: None,
     })
 }
 
-fn finish(features: Vec<Feature>) -> Result<ParsedGeoData, String> {
-    let fc = geojson::FeatureCollection {
-        bbox: None,
-        features,
-        foreign_members: None,
-    };
-    let json = serde_json::to_string(&fc).map_err(|e| e.to_string())?;
-    parse_geojson_str(&json)
-}
-
 // ---------------------------------------------------------------------------
-// GPKG binary geometry decoding
+// GPKG binary geometry decoding (hardened against recursion & EWKB SRID shift)
 // ---------------------------------------------------------------------------
 
 /// Decode a GeoPackage geometry blob: `"GP"` header + envelope + standard WKB.
@@ -153,8 +201,6 @@ pub fn decode_gpkg_blob(blob: &[u8]) -> Result<GeoValue, String> {
         return Err("extended GPKG geometry headers are not supported".into());
     }
 
-    // Header byte-order only affects the srs_id/envelope fields, which are
-    // skipped; WKB carries its own endianness marker.
     let envelope_code = (flags >> 1) & 0x07;
     let envelope_doubles = match envelope_code {
         0 => 0usize,
@@ -165,7 +211,9 @@ pub fn decode_gpkg_blob(blob: &[u8]) -> Result<GeoValue, String> {
     };
     let empty = flags & 0x10 != 0;
 
-    let wkb_offset = 8 + envelope_doubles * 8;
+    let wkb_offset = 8usize
+        .checked_add(envelope_doubles * 8)
+        .ok_or("GPKG envelope offset overflow")?;
     if blob.len() < wkb_offset {
         return Err("truncated GPKG geometry header".into());
     }
@@ -176,15 +224,19 @@ pub fn decode_gpkg_blob(blob: &[u8]) -> Result<GeoValue, String> {
     decode_wkb(&blob[wkb_offset..])
 }
 
-/// Decode one standard WKB geometry (ISO encoding; tolerates EWKB size flags).
+/// Decode one standard WKB/EWKB geometry with strict recursion and bounds checks.
 pub fn decode_wkb(data: &[u8]) -> Result<GeoValue, String> {
     let mut pos = 0usize;
-    let value = decode_wkb_inner(data, &mut pos)?;
-    Ok(value)
+    decode_wkb_inner(data, &mut pos, 0)
 }
 
-fn decode_wkb_inner(data: &[u8], pos: &mut usize) -> Result<GeoValue, String> {
-    if *pos + 5 > data.len() {
+fn decode_wkb_inner(data: &[u8], pos: &mut usize, depth: usize) -> Result<GeoValue, String> {
+    if depth > MAX_RECURSION_DEPTH {
+        return Err(format!(
+            "WKB geometry nesting exceeds maximum depth of {MAX_RECURSION_DEPTH}"
+        ));
+    }
+    if data.len().saturating_sub(*pos) < 5 {
         return Err("truncated WKB header".into());
     }
     let little_endian = match data[*pos] {
@@ -193,11 +245,12 @@ fn decode_wkb_inner(data: &[u8], pos: &mut usize) -> Result<GeoValue, String> {
         b => return Err(format!("invalid WKB byte-order byte {b}")),
     };
     *pos += 1;
+
     let rd_u32 = |data: &[u8], pos: &mut usize| -> Result<u64, String> {
-        if *pos + 4 > data.len() {
+        if data.len().saturating_sub(*pos) < 4 {
             return Err("truncated WKB integer".into());
         }
-        let bytes: [u8; 4] = data[*pos..*pos + 4].try_into().unwrap();
+        let bytes = [data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]];
         *pos += 4;
         Ok(if little_endian {
             u32::from_le_bytes(bytes) as u64
@@ -208,10 +261,11 @@ fn decode_wkb_inner(data: &[u8], pos: &mut usize) -> Result<GeoValue, String> {
 
     let raw_type = rd_u32(data, pos)?;
 
-    // Normalize ISO (+1000/+2000/+3000) and EWKB (high-bit) dimension flags.
     let mut has_z = false;
     let mut has_m = false;
-    let mut base_type = raw_type & 0xFF;
+    let mut has_srid = false;
+    let base_type: u64;
+
     if (3000..4000).contains(&raw_type) {
         has_z = true;
         has_m = true;
@@ -229,18 +283,36 @@ fn decode_wkb_inner(data: &[u8], pos: &mut usize) -> Result<GeoValue, String> {
         if raw_type & 0x4000_0000 != 0 {
             has_m = true;
         }
-        base_type &= 0xFF;
+        if raw_type & 0x2000_0000 != 0 {
+            has_srid = true;
+        }
+        base_type = raw_type & 0xFF;
+    }
+
+    // EWKB embeds a 4-byte SRID integer right after the geometry type when bit 0x2000_0000 is set.
+    if has_srid {
+        let _srid = rd_u32(data, pos)?;
     }
 
     let dims = 2 + usize::from(has_z) + usize::from(has_m);
 
     fn coord(data: &[u8], pos: &mut usize, dims: usize, le: bool) -> Result<Vec<f64>, String> {
-        if *pos + dims * 8 > data.len() {
+        let needed = dims.checked_mul(8).ok_or("WKB coordinate size overflow")?;
+        if data.len().saturating_sub(*pos) < needed {
             return Err("truncated WKB coordinate".into());
         }
         let mut out = Vec::with_capacity(2);
         for d in 0..dims {
-            let bytes: [u8; 8] = data[*pos..*pos + 8].try_into().unwrap();
+            let bytes = [
+                data[*pos],
+                data[*pos + 1],
+                data[*pos + 2],
+                data[*pos + 3],
+                data[*pos + 4],
+                data[*pos + 5],
+                data[*pos + 6],
+                data[*pos + 7],
+            ];
             *pos += 8;
             let v = if le {
                 f64::from_le_bytes(bytes)
@@ -248,6 +320,9 @@ fn decode_wkb_inner(data: &[u8], pos: &mut usize) -> Result<GeoValue, String> {
                 f64::from_be_bytes(bytes)
             };
             if d < 2 {
+                if !v.is_finite() {
+                    return Err("WKB coordinate contains non-finite value".into());
+                }
                 out.push(v);
             }
         }
@@ -258,6 +333,10 @@ fn decode_wkb_inner(data: &[u8], pos: &mut usize) -> Result<GeoValue, String> {
         1 => Ok(GeoValue::Point(coord(data, pos, dims, little_endian)?)),
         2 => {
             let n = rd_u32(data, pos)? as usize;
+            let max_possible = data.len().saturating_sub(*pos) / (dims * 8);
+            if n > max_possible {
+                return Err("WKB LineString point count exceeds remaining bytes".into());
+            }
             let mut pts = Vec::with_capacity(n.min(4096));
             for _ in 0..n {
                 pts.push(coord(data, pos, dims, little_endian)?);
@@ -266,9 +345,17 @@ fn decode_wkb_inner(data: &[u8], pos: &mut usize) -> Result<GeoValue, String> {
         }
         3 => {
             let ring_count = rd_u32(data, pos)? as usize;
+            let max_rings = data.len().saturating_sub(*pos) / 4;
+            if ring_count > max_rings {
+                return Err("WKB Polygon ring count exceeds remaining bytes".into());
+            }
             let mut rings = Vec::with_capacity(ring_count.min(1024));
             for _ in 0..ring_count {
                 let n = rd_u32(data, pos)? as usize;
+                let max_pts = data.len().saturating_sub(*pos) / (dims * 8);
+                if n > max_pts {
+                    return Err("WKB Polygon ring vertex count exceeds remaining bytes".into());
+                }
                 let mut ring = Vec::with_capacity(n.min(4096));
                 for _ in 0..n {
                     ring.push(coord(data, pos, dims, little_endian)?);
@@ -279,9 +366,13 @@ fn decode_wkb_inner(data: &[u8], pos: &mut usize) -> Result<GeoValue, String> {
         }
         4..=7 => {
             let n = rd_u32(data, pos)? as usize;
+            let max_parts = data.len().saturating_sub(*pos) / 5;
+            if n > max_parts {
+                return Err("WKB multi-geometry part count exceeds remaining bytes".into());
+            }
             let mut parts = Vec::with_capacity(n.min(4096));
             for _ in 0..n {
-                parts.push(decode_wkb_inner(data, pos)?);
+                parts.push(decode_wkb_inner(data, pos, depth + 1)?);
             }
             match base_type {
                 4 => Ok(GeoValue::MultiPoint(

@@ -1,4 +1,5 @@
-use geo::{Centroid, Coord, LineString, Polygon};
+use crate::gis::validate::{extract_valid_coords, geojson_to_geo};
+use geo::Centroid;
 use geojson::{Feature, FeatureCollection, Geometry, Value as GeoValue};
 use serde_json::Map;
 
@@ -9,7 +10,7 @@ pub fn calculate_centroids(
         return Err("No features to compute centroids for".to_string());
     }
 
-    let mut output_features = Vec::new();
+    let mut output_features = Vec::with_capacity(fc.features.len());
 
     for (i, feature) in fc.features.iter().enumerate() {
         if let Some(ref geom) = feature.geometry {
@@ -50,97 +51,29 @@ pub fn calculate_centroids(
     Ok((out_fc, summary))
 }
 
-fn compute_geom_centroid(geom: &Geometry) -> Option<Vec<f64>> {
-    match &geom.value {
-        GeoValue::Point(p) => {
-            if p.len() >= 2 && p[0].is_finite() && p[1].is_finite() {
-                Some(vec![p[0], p[1]])
-            } else {
-                None
+/// Compute the true geometric centroid of any GeoJSON geometry:
+/// area-weighted for Polygons (including holes) and MultiPolygons,
+/// length-weighted for LineStrings, mean for Points/MultiPoints.
+pub fn compute_geom_centroid(geom: &Geometry) -> Option<Vec<f64>> {
+    if let Some(geo_geom) = geojson_to_geo(geom) {
+        if let Some(pt) = geo_geom.centroid() {
+            if pt.x().is_finite() && pt.y().is_finite() {
+                return Some(vec![pt.x(), pt.y()]);
             }
         }
-        GeoValue::MultiPoint(pts) => {
-            if pts.is_empty() {
-                return None;
-            }
-            let mut sum_x = 0.0;
-            let mut sum_y = 0.0;
-            let mut count = 0.0;
-            for p in pts {
-                if p.len() >= 2 && p[0].is_finite() && p[1].is_finite() {
-                    sum_x += p[0];
-                    sum_y += p[1];
-                    count += 1.0;
-                }
-            }
-            if count > 0.0 {
-                Some(vec![sum_x / count, sum_y / count])
-            } else {
-                None
-            }
-        }
-        GeoValue::Polygon(rings) => {
-            if rings.is_empty() || rings[0].is_empty() {
-                return None;
-            }
-            let exterior_coords: Vec<Coord<f64>> = rings[0]
-                .iter()
-                .filter(|c| c.len() >= 2 && c[0].is_finite() && c[1].is_finite())
-                .map(|c| Coord { x: c[0], y: c[1] })
-                .collect();
-            if exterior_coords.len() < 3 {
-                return None;
-            }
-            let poly = Polygon::new(LineString::new(exterior_coords), vec![]);
-            poly.centroid().map(|p| vec![p.x(), p.y()])
-        }
-        GeoValue::MultiPolygon(polys) => {
-            let mut all_centroids = Vec::new();
-            for rings in polys {
-                if rings.is_empty() || rings[0].is_empty() {
-                    continue;
-                }
-                let coords: Vec<Coord<f64>> = rings[0]
-                    .iter()
-                    .filter(|c| c.len() >= 2 && c[0].is_finite() && c[1].is_finite())
-                    .map(|c| Coord { x: c[0], y: c[1] })
-                    .collect();
-                if coords.len() >= 3 {
-                    let poly = Polygon::new(LineString::new(coords), vec![]);
-                    if let Some(c) = poly.centroid() {
-                        all_centroids.push(c);
-                    }
-                }
-            }
-            if all_centroids.is_empty() {
-                return None;
-            }
-            let count = all_centroids.len() as f64;
-            let avg_x: f64 = all_centroids.iter().map(|p| p.x()).sum::<f64>() / count;
-            let avg_y: f64 = all_centroids.iter().map(|p| p.y()).sum::<f64>() / count;
-            Some(vec![avg_x, avg_y])
-        }
-        _ => {
-            let mut all_coords = Vec::new();
-            super::convex_hull::extract_coords_from_geom(geom, &mut all_coords);
-            if all_coords.is_empty() {
-                return None;
-            }
-            let mut sum_x = 0.0;
-            let mut sum_y = 0.0;
-            let mut count = 0.0;
-            for c in &all_coords {
-                if c.len() >= 2 && c[0].is_finite() && c[1].is_finite() {
-                    sum_x += c[0];
-                    sum_y += c[1];
-                    count += 1.0;
-                }
-            }
-            if count > 0.0 {
-                Some(vec![sum_x / count, sum_y / count])
-            } else {
-                None
-            }
-        }
+    }
+    // Fallback for degenerate geometries (e.g. zero-area ring): mean of valid vertices.
+    let mut coords = Vec::new();
+    extract_valid_coords(geom, &mut coords);
+    if coords.is_empty() {
+        return None;
+    }
+    let n = coords.len() as f64;
+    let x = coords.iter().map(|c| c.0).sum::<f64>() / n;
+    let y = coords.iter().map(|c| c.1).sum::<f64>() / n;
+    if x.is_finite() && y.is_finite() {
+        Some(vec![x, y])
+    } else {
+        None
     }
 }

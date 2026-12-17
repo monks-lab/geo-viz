@@ -1,16 +1,16 @@
-//! Geostatistical Analyst: deterministic and probabilistic surface
-//! prediction from scattered points with z-values (IDW, Ordinary Kriging).
-//!
-//! Prediction grids are emitted as GeoJSON point features so results flow
-//! through the existing layer pipeline; kriging additionally reports the
-//! standard error surface as a second property.
+//! Geostatistical Analyst: parallelized IDW and Ordinary Kriging with properly
+//! averaged empirical semivariograms, consistent metric distances, and
+//! extent-preserving adaptive grid spacing.
 
+use crate::gis::centroid::compute_geom_centroid;
 use crate::gis::metrics::haversine_distance;
 use crate::gis::spatial_statistics::solve_linear;
+use crate::gis::validate::{coord_xy, validate_positive_finite};
 use geojson::{Feature, FeatureCollection, Value as GeoValue};
+use rayon::prelude::*;
+use rstar::{primitives::GeomWithData, RTree};
 use serde_json::{json, Map, Value as JsonValue};
 
-/// Semivariogram model families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VariogramModel {
     Spherical,
@@ -20,7 +20,7 @@ pub enum VariogramModel {
 
 impl VariogramModel {
     fn parse(value: Option<&str>) -> Self {
-        match value {
+        match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some("exponential") => Self::Exponential,
             Some("gaussian") => Self::Gaussian,
             _ => Self::Spherical,
@@ -35,15 +35,23 @@ impl VariogramModel {
         }
     }
 
-    /// γ(h) for nugget c0, sill c, range a.
-    fn gamma(self, h: f64, nugget: f64, sill: f64, range: f64) -> f64 {
+    /// Semivariance γ(h) in meters for nugget c0, sill c0+c, range a (meters).
+    pub(crate) fn gamma(self, h: f64, nugget: f64, sill: f64, range: f64) -> f64 {
+        let range = range.max(1e-6);
         let c = (sill - nugget).max(0.0);
-        if h >= range && self != Self::Exponential {
-            return nugget + c;
+        if h <= 0.0 {
+            return 0.0;
         }
         let r = h / range;
         match self {
-            Self::Spherical => nugget + c * (1.5 * r - 0.5 * r * r * r),
+            Self::Spherical => {
+                if h >= range {
+                    nugget + c
+                } else {
+                    nugget + c * (1.5 * r - 0.5 * r * r * r)
+                }
+            }
+            // Both Exponential and Gaussian are asymptotic models (never hard-clipped at h = range).
             Self::Exponential => nugget + c * (1.0 - (-3.0 * r).exp()),
             Self::Gaussian => nugget + c * (1.0 - (-3.0 * r * r).exp()),
         }
@@ -64,36 +72,27 @@ fn z_samples(fc: &FeatureCollection, field: &str) -> Result<Vec<Sample>, String>
             .as_ref()
             .and_then(|p| p.get(field))
             .and_then(JsonValue::as_f64)
+            .filter(|v| v.is_finite())
         else {
             continue;
         };
         let Some(geom) = &feature.geometry else {
             continue;
         };
-        let (lng, lat) = match &geom.value {
-            GeoValue::Point(c) => (c[0], c[1]),
-            _ => {
-                let mut pts = Vec::new();
-                crate::gis::spatial_statistics::collect_points_pub(&geom.value, &mut pts);
-                if pts.is_empty() {
-                    continue;
-                }
-                let n = pts.len() as f64;
-                (
-                    pts.iter().map(|p| p[0]).sum::<f64>() / n,
-                    pts.iter().map(|p| p[1]).sum::<f64>() / n,
-                )
-            }
+        let xy = match &geom.value {
+            GeoValue::Point(c) => coord_xy(c),
+            _ => compute_geom_centroid(geom).map(|c| (c[0], c[1])),
         };
-        samples.push(Sample { lng, lat, value: v });
+        if let Some((lng, lat)) = xy {
+            samples.push(Sample { lng, lat, value: v });
+        }
     }
     if samples.len() < 3 {
-        return Err("at least 3 features with the value field are required".into());
+        return Err("at least 3 features with finite numeric values are required".into());
     }
     Ok(samples)
 }
 
-/// Bounding box of the samples with a small margin, used as the prediction extent.
 fn sample_bounds(samples: &[Sample]) -> (f64, f64, f64, f64) {
     let min_lng = samples.iter().map(|s| s.lng).fold(f64::INFINITY, f64::min);
     let max_lng = samples
@@ -115,8 +114,33 @@ fn sample_bounds(samples: &[Sample]) -> (f64, f64, f64, f64) {
     )
 }
 
-/// Inverse Distance Weighting: prediction grid over the sample extent.
-/// Weight = 1/d^power; `max_neighbors` nearest samples participate.
+/// Compute grid dimensions `(cols, rows, step_lng, step_lat)` spanning the FULL
+/// bounding box while capping resolution to `max_dim` (never truncating extent).
+fn grid_layout(
+    min_lng: f64,
+    min_lat: f64,
+    max_lng: f64,
+    max_lat: f64,
+    cell_size_km: f64,
+    max_dim: usize,
+) -> (usize, usize, f64, f64) {
+    let mid_lat = (min_lat + max_lat) / 2.0;
+    let cos_lat = mid_lat.to_radians().cos().abs().max(0.01);
+    let base_step_lat = (cell_size_km / 110.54).max(1e-4);
+    let base_step_lng = (cell_size_km / (111.32 * cos_lat)).max(1e-4);
+
+    let span_lng = (max_lng - min_lng).max(1e-6);
+    let span_lat = (max_lat - min_lat).max(1e-6);
+
+    let cols = (((span_lng / base_step_lng).ceil() as usize) + 1).clamp(2, max_dim);
+    let rows = (((span_lat / base_step_lat).ceil() as usize) + 1).clamp(2, max_dim);
+
+    let step_lng = span_lng / (cols - 1) as f64;
+    let step_lat = span_lat / (rows - 1) as f64;
+    (cols, rows, step_lng, step_lat)
+}
+
+/// Parallel Inverse Distance Weighting surface interpolation with R-tree k-NN.
 pub fn inverse_distance_weighting(
     fc: &FeatureCollection,
     field: &str,
@@ -124,38 +148,65 @@ pub fn inverse_distance_weighting(
     cell_size_km: f64,
     max_neighbors: usize,
 ) -> Result<(FeatureCollection, JsonValue), String> {
-    if power <= 0.0 {
-        return Err("IDW power exponent must be positive".into());
-    }
-    let field = field.to_string();
-    let samples = z_samples(fc, &field)?;
+    let power = validate_positive_finite(power, "IDW power")?;
+    let cell_size_km = validate_positive_finite(cell_size_km, "cell_size_km")?;
+    let k = max_neighbors.clamp(1, 64);
+
+    let samples = z_samples(fc, field)?;
     let (min_lng, min_lat, max_lng, max_lat) = sample_bounds(&samples);
-    let step = (cell_size_km / 111.32).max(1e-4); // approx degrees per cell
+    let (cols, rows, step_lng, step_lat) =
+        grid_layout(min_lng, min_lat, max_lng, max_lat, cell_size_km, 200);
 
-    let cols = (((max_lng - min_lng) / step).ceil() as usize + 1).min(200);
-    let rows = (((max_lat - min_lat) / step).ceil() as usize + 1).min(200);
+    let rtree: RTree<GeomWithData<[f64; 2], usize>> = RTree::bulk_load(
+        samples
+            .iter()
+            .enumerate()
+            .map(|(i, s)| GeomWithData::new([s.lng, s.lat], i))
+            .collect(),
+    );
 
-    let mut features = Vec::with_capacity(cols * rows);
-    let mut values: Vec<f64> = Vec::with_capacity(cols * rows);
-    for r in 0..rows {
-        for c in 0..cols {
-            let lng = min_lng + step * c as f64;
-            let lat = min_lat + step * r as f64;
-            // Nearest max_neighbors by distance.
-            let mut dists: Vec<(f64, f64)> = samples
-                .iter()
-                .map(|s| (haversine_distance(&[lng, lat], &[s.lng, s.lat]), s.value))
+    let cell_coords: Vec<(f64, f64)> = (0..rows)
+        .flat_map(|r| {
+            let lat = min_lat + step_lat * r as f64;
+            (0..cols).map(move |c| (min_lng + step_lng * c as f64, lat))
+        })
+        .collect();
+
+    let results: Vec<(Feature, f64)> = cell_coords
+        .par_iter()
+        .map(|&(lng, lat)| {
+            // Pull 2*k Euclidean candidates from R-tree and rank by exact haversine.
+            let mut dists: Vec<(f64, f64)> = rtree
+                .nearest_neighbor_iter([lng, lat])
+                .take((k * 2).min(samples.len()))
+                .map(|item| {
+                    let s = &samples[item.data];
+                    (haversine_distance(&[lng, lat], &[s.lng, s.lat]), s.value)
+                })
                 .collect();
             dists.sort_by(|a, b| a.0.total_cmp(&b.0));
-            dists.truncate(max_neighbors.max(1));
+            dists.truncate(k);
 
             let exact = dists.iter().find(|(d, _)| *d < 1.0);
             let (prediction, weight_sum) = if let Some((_, v)) = exact {
                 (*v, 1.0)
             } else {
-                let w_sum: f64 = dists.iter().map(|(d, _)| d.powf(-power)).sum();
-                let v: f64 = dists.iter().map(|(d, val)| val * d.powf(-power)).sum();
-                (v / w_sum, w_sum)
+                // Scale distances by minimum distance to avoid floating-point underflow on huge `power`.
+                let d_min = dists.first().map(|(d, _)| *d).unwrap_or(1.0).max(1.0);
+                let mut w_sum = 0.0;
+                let mut v_sum = 0.0;
+                for &(d, val) in &dists {
+                    let w = (d / d_min).powf(-power);
+                    if w.is_finite() {
+                        w_sum += w;
+                        v_sum += w * val;
+                    }
+                }
+                if w_sum > 0.0 {
+                    (v_sum / w_sum, w_sum)
+                } else {
+                    (dists[0].1, 1.0)
+                }
             };
 
             let mut props = Map::new();
@@ -167,16 +218,22 @@ pub fn inverse_distance_weighting(
                 "idw_weight_sum".into(),
                 json!((weight_sum * 1000.0).round() / 1000.0),
             );
-            values.push(prediction);
-            features.push(Feature {
+            let feature = Feature {
                 bbox: None,
                 geometry: Some(geojson::Geometry::new(GeoValue::Point(vec![lng, lat]))),
                 id: None,
                 properties: Some(props),
                 foreign_members: None,
-            });
-        }
-    }
+            };
+            (feature, prediction)
+        })
+        .collect();
+
+    let (features, values): (Vec<Feature>, Vec<f64>) = results.into_iter().unzip();
+    let count = values.len();
+    let pred_min = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let pred_max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let pred_mean = values.iter().sum::<f64>() / count.max(1) as f64;
 
     Ok((
         FeatureCollection {
@@ -189,29 +246,28 @@ pub fn inverse_distance_weighting(
             "field": field,
             "power": power,
             "cell_size_km": cell_size_km,
-            "max_neighbors": max_neighbors,
-            "grid_cells": values.len(),
-            "predicted_min": (values.iter().cloned().fold(f64::INFINITY, f64::min) * 1000.0).round() / 1000.0,
-            "predicted_max": (values.iter().cloned().fold(f64::NEG_INFINITY, f64::max) * 1000.0).round() / 1000.0,
-            "predicted_mean": (values.iter().sum::<f64>() / values.len() as f64 * 1000.0).round() / 1000.0
+            "max_neighbors": k,
+            "grid_cells": count,
+            "predicted_min": (pred_min * 1000.0).round() / 1000.0,
+            "predicted_max": (pred_max * 1000.0).round() / 1000.0,
+            "predicted_mean": (pred_mean * 1000.0).round() / 1000.0
         }),
     ))
 }
 
-/// Fitted variogram parameters (nugget, sill, range) + model family.
 #[derive(Debug, Clone, Copy)]
 pub struct Variogram {
     pub model: VariogramModel,
     pub nugget: f64,
     pub sill: f64,
-    pub range_deg: f64,
+    pub range_m: f64,
 }
 
-/// Empirical semivariance binned by lag distance, then coarse grid-search fit.
+/// Empirical semivariance binned by lag distance (meters), fitted against the
+/// **averaged** bin semivariance `bin_sum[b] / bin_count[b]`.
 fn fit_variogram(samples: &[Sample], model: VariogramModel) -> Variogram {
     let n = samples.len();
-    // Pairwise (distance, squared-diff/2).
-    let mut pairs: Vec<(f64, f64)> = Vec::new();
+    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(n * (n - 1) / 2);
     for i in 0..n {
         for j in (i + 1)..n {
             let d = haversine_distance(
@@ -227,11 +283,10 @@ fn fit_variogram(samples: &[Sample], model: VariogramModel) -> Variogram {
         .fold(f64::NEG_INFINITY, f64::max)
         .max(1.0);
     let var_total: f64 = pairs.iter().map(|(_, g)| *g).sum::<f64>() / pairs.len().max(1) as f64;
-    let sill = (var_total * 2.0).max(1e-9); // semivariance plateaus near 2*mean(γ) ≈ variance
+    let sill = var_total.max(1e-9);
 
-    // Bin empirical semivariance into 12 lag bins up to half the max distance.
-    let lag_max = max_d * 0.5;
-    let bins = 12;
+    let lag_max = (max_d * 0.6).max(1.0);
+    let bins = 12usize;
     let mut bin_sum = vec![0.0; bins];
     let mut bin_count = vec![0usize; bins];
     for &(d, g) in &pairs {
@@ -242,49 +297,46 @@ fn fit_variogram(samples: &[Sample], model: VariogramModel) -> Variogram {
         }
     }
 
-    // Coarse grid search over nugget/range minimizing squared error vs binned γ.
     let mut best = Variogram {
         model,
         nugget: 0.0,
         sill,
-        range_deg: 1.0,
+        range_m: lag_max * 0.5,
     };
     let mut best_err = f64::INFINITY;
-    for nugget_frac in [0.0, 0.1, 0.25, 0.5] {
+
+    for nugget_frac in [0.0, 0.05, 0.15, 0.3, 0.5] {
         let nugget = sill * nugget_frac;
-        for range_scale in [0.15, 0.3, 0.5, 0.75, 1.0] {
-            let range = lag_max * range_scale;
-            let mut err = 0.0;
-            for (b, count) in bin_count.iter().enumerate() {
-                if *count == 0 {
-                    continue;
+        for sill_mult in [0.8, 1.0, 1.25, 1.5] {
+            let cand_sill = (sill * sill_mult).max(nugget + 1e-9);
+            for range_scale in [0.15, 0.3, 0.5, 0.75, 1.0, 1.25] {
+                let range_m = (lag_max * range_scale).max(1.0);
+                let mut err = 0.0;
+                for (b, &count) in bin_count.iter().enumerate() {
+                    if count == 0 {
+                        continue;
+                    }
+                    let lag = (b as f64 + 0.5) / bins as f64 * lag_max;
+                    let empirical_gamma = bin_sum[b] / count as f64;
+                    let predicted = model.gamma(lag, nugget, cand_sill, range_m);
+                    err += count as f64 * (predicted - empirical_gamma).powi(2);
                 }
-                let lag = (b as f64 + 0.5) / bins as f64 * lag_max;
-                let predicted = model.gamma(lag, nugget, sill, range);
-                err += *count as f64 * (predicted - bin_sum[b]).powi(2);
-            }
-            if err < best_err {
-                best_err = err;
-                best = Variogram {
-                    model,
-                    nugget,
-                    sill,
-                    // store range in degrees for direct haversine-free reuse
-                    range_deg: range / 111_320.0,
-                };
+                if err < best_err {
+                    best_err = err;
+                    best = Variogram {
+                        model,
+                        nugget,
+                        sill: cand_sill,
+                        range_m,
+                    };
+                }
             }
         }
     }
     best
 }
 
-fn gamma_deg(_model: VariogramModel, h_deg: f64, v: &Variogram) -> f64 {
-    v.model
-        .gamma(h_deg * 111_320.0, v.nugget, v.sill, v.range_deg * 111_320.0)
-}
-
-/// Ordinary Kriging: best linear unbiased prediction on a grid with a fitted
-/// variogram. Emits `predicted` plus `standard_error` per grid cell.
+/// Parallel Ordinary Kriging using consistent metric distances and fitted variogram.
 pub fn ordinary_kriging(
     fc: &FeatureCollection,
     field: &str,
@@ -292,89 +344,119 @@ pub fn ordinary_kriging(
     cell_size_km: f64,
     max_neighbors: usize,
 ) -> Result<(FeatureCollection, JsonValue), String> {
-    let field = field.to_string();
+    let cell_size_km = validate_positive_finite(cell_size_km, "cell_size_km")?;
+    let k = max_neighbors.clamp(3, 32);
+
     let model = VariogramModel::parse(model_str);
-    let samples = z_samples(fc, &field)?;
+    let samples = z_samples(fc, field)?;
     if samples.len() > 400 {
-        // Kriging solves an (N+1) system; cap for responsiveness.
         return Err(format!(
             "ordinary kriging supports up to 400 points; dataset has {} (use IDW for dense sets)",
             samples.len()
         ));
     }
     let variogram = fit_variogram(&samples, model);
-    let n = samples.len();
 
     let (min_lng, min_lat, max_lng, max_lat) = sample_bounds(&samples);
-    let step = (cell_size_km / 111.32).max(1e-4);
-    let cols = (((max_lng - min_lng) / step).ceil() as usize + 1).min(150);
-    let rows = (((max_lat - min_lat) / step).ceil() as usize + 1).min(150);
+    let (cols, rows, step_lng, step_lat) =
+        grid_layout(min_lng, min_lat, max_lng, max_lat, cell_size_km, 150);
 
-    let mut features = Vec::with_capacity(cols * rows);
-    let mut err_sum = 0.0;
-    for r in 0..rows {
-        for c in 0..cols {
-            let lng = min_lng + step * c as f64;
-            let lat = min_lat + step * r as f64;
+    let rtree: RTree<GeomWithData<[f64; 2], usize>> = RTree::bulk_load(
+        samples
+            .iter()
+            .enumerate()
+            .map(|(i, s)| GeomWithData::new([s.lng, s.lat], i))
+            .collect(),
+    );
 
-            let mut dists: Vec<(usize, f64)> = (0..n)
-                .map(|i| {
-                    (
-                        i,
-                        ((samples[i].lng - lng).powi(2) + (samples[i].lat - lat).powi(2)).sqrt(),
-                    )
+    let cell_coords: Vec<(f64, f64)> = (0..rows)
+        .flat_map(|r| {
+            let lat = min_lat + step_lat * r as f64;
+            (0..cols).map(move |c| (min_lng + step_lng * c as f64, lat))
+        })
+        .collect();
+
+    let solved_cells: Vec<(Feature, f64)> = cell_coords
+        .par_iter()
+        .filter_map(|&(lng, lat)| {
+            let mut dists: Vec<(usize, f64)> = rtree
+                .nearest_neighbor_iter([lng, lat])
+                .take((k * 2).min(samples.len()))
+                .map(|item| {
+                    let s = &samples[item.data];
+                    (item.data, haversine_distance(&[lng, lat], &[s.lng, s.lat]))
                 })
                 .collect();
             dists.sort_by(|a, b| a.1.total_cmp(&b.1));
-            let chosen: Vec<usize> = dists
-                .into_iter()
-                .take(max_neighbors.max(1))
-                .map(|(i, _)| i)
-                .collect();
+            dists.truncate(k);
 
-            // Solve on the reduced neighborhood: rebuild rows for chosen indices.
+            // Exact coincidence with a sample point returns exact sample value with 0 error.
+            if let Some(&(idx, d)) = dists.first() {
+                if d < 1.0 {
+                    let mut props = Map::new();
+                    props.insert(
+                        "predicted".into(),
+                        json!((samples[idx].value * 1000.0).round() / 1000.0),
+                    );
+                    props.insert("standard_error".into(), json!(0.0));
+                    return Some((
+                        Feature {
+                            bbox: None,
+                            geometry: Some(geojson::Geometry::new(GeoValue::Point(vec![lng, lat]))),
+                            id: None,
+                            properties: Some(props),
+                            foreign_members: None,
+                        },
+                        0.0,
+                    ));
+                }
+            }
+
+            let chosen: Vec<(usize, f64)> = dists;
             let m = chosen.len();
             let mut sys = vec![vec![0.0; m + 1]; m + 1];
-            for (a, &i) in chosen.iter().enumerate() {
-                for (b, &j) in chosen.iter().enumerate() {
-                    let d = ((samples[i].lng - samples[j].lng).powi(2)
-                        + (samples[i].lat - samples[j].lat).powi(2))
-                    .sqrt();
+            for (a, &(i, _)) in chosen.iter().enumerate() {
+                for (b, &(j, _)) in chosen.iter().enumerate() {
                     sys[a][b] = if i == j {
                         0.0
                     } else {
-                        gamma_deg(model, d, &variogram)
+                        let d_m = haversine_distance(
+                            &[samples[i].lng, samples[i].lat],
+                            &[samples[j].lng, samples[j].lat],
+                        );
+                        variogram.model.gamma(
+                            d_m,
+                            variogram.nugget,
+                            variogram.sill,
+                            variogram.range_m,
+                        )
                     };
                 }
                 sys[a][m] = 1.0;
                 sys[m][a] = 1.0;
             }
             let mut rhs = vec![0.0; m + 1];
-            for (a, &i) in chosen.iter().enumerate() {
-                let d = ((samples[i].lng - lng).powi(2) + (samples[i].lat - lat).powi(2)).sqrt();
-                rhs[a] = gamma_deg(model, d, &variogram);
+            for (a, &(_, d_m)) in chosen.iter().enumerate() {
+                rhs[a] =
+                    variogram
+                        .model
+                        .gamma(d_m, variogram.nugget, variogram.sill, variogram.range_m);
             }
-            let Some(sol) = solve_linear(&sys, &rhs[..m + 1]) else {
-                continue;
-            };
+            rhs[m] = 1.0;
+
+            let sol = solve_linear(&sys, &rhs)?;
             let prediction: f64 = sol[..m]
                 .iter()
                 .zip(chosen.iter())
-                .map(|(&w, &i)| w * samples[i].value)
+                .map(|(&w, &(i, _))| w * samples[i].value)
                 .sum();
-            // kriging variance = Σ λj γ(s0, sj) + μ
             let variance: f64 = sol[..m]
                 .iter()
-                .zip(chosen.iter())
-                .map(|(&w, &i)| {
-                    let d =
-                        ((samples[i].lng - lng).powi(2) + (samples[i].lat - lat).powi(2)).sqrt();
-                    w * gamma_deg(model, d, &variogram)
-                })
+                .zip(rhs[..m].iter())
+                .map(|(&w, &g)| w * g)
                 .sum::<f64>()
                 + sol[m];
             let stderr = variance.max(0.0).sqrt();
-            err_sum += stderr;
 
             let mut props = Map::new();
             props.insert(
@@ -385,22 +467,27 @@ pub fn ordinary_kriging(
                 "standard_error".into(),
                 json!((stderr * 1000.0).round() / 1000.0),
             );
-            features.push(Feature {
-                bbox: None,
-                geometry: Some(geojson::Geometry::new(GeoValue::Point(vec![lng, lat]))),
-                id: None,
-                properties: Some(props),
-                foreign_members: None,
-            });
-        }
-    }
+            Some((
+                Feature {
+                    bbox: None,
+                    geometry: Some(geojson::Geometry::new(GeoValue::Point(vec![lng, lat]))),
+                    id: None,
+                    properties: Some(props),
+                    foreign_members: None,
+                },
+                stderr,
+            ))
+        })
+        .collect();
 
+    let (features, errs): (Vec<Feature>, Vec<f64>) = solved_cells.into_iter().unzip();
     let grid_cells = features.len();
     let mean_stderr = if grid_cells == 0 {
         0.0
     } else {
-        err_sum / grid_cells as f64
+        errs.iter().sum::<f64>() / grid_cells as f64
     };
+
     Ok((
         FeatureCollection {
             bbox: None,
@@ -413,7 +500,7 @@ pub fn ordinary_kriging(
             "variogram_model": variogram.model.name(),
             "nugget": (variogram.nugget * 1000.0).round() / 1000.0,
             "sill": (variogram.sill * 1000.0).round() / 1000.0,
-            "range_km": ((variogram.range_deg * 111.32) * 10.0).round() / 10.0,
+            "range_km": ((variogram.range_m / 1000.0) * 10.0).round() / 10.0,
             "grid_cells": grid_cells,
             "mean_standard_error": (mean_stderr * 1000.0).round() / 1000.0
         }),
@@ -457,9 +544,6 @@ mod tests {
         let (out, summary) = inverse_distance_weighting(&fc, "z", 2.0, 20.0, 4).unwrap();
         assert!(!out.features.is_empty());
         assert_eq!(summary["method"], "idw");
-        // A grid cell coinciding with a sample must reproduce its value.
-        // The grid cell nearest to sample (0,0,10) must predict ~10: the
-        // sample dominates the inverse-distance weighting at close range.
         let nearest = out
             .features
             .iter()
@@ -509,24 +593,8 @@ mod tests {
 
     #[test]
     fn test_variogram_models_differ() {
-        let v = Variogram {
-            model: VariogramModel::Spherical,
-            nugget: 1.0,
-            sill: 10.0,
-            range_deg: 0.1,
-        };
-        let g = VariogramModel::Gaussian.gamma(
-            0.05 * 111_320.0,
-            v.nugget,
-            v.sill,
-            v.range_deg * 111_320.0,
-        );
-        let s = VariogramModel::Spherical.gamma(
-            0.05 * 111_320.0,
-            v.nugget,
-            v.sill,
-            v.range_deg * 111_320.0,
-        );
+        let g = VariogramModel::Gaussian.gamma(5_000.0, 1.0, 10.0, 10_000.0);
+        let s = VariogramModel::Spherical.gamma(5_000.0, 1.0, 10.0, 10_000.0);
         assert!((g - s).abs() > 1e-6);
     }
 

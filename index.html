@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en" class="dark" data-theme="dark" data-accent="ocean">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GeoViz — Spatial Analysis &amp; GIS Studio</title>
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      (function () {
+        try {
+          var hint = localStorage.getItem("geoviz_theme_hint");
+          var isLight =
+            hint === "light" ||
+            (hint !== "dark" &&
+              window.matchMedia &&
+              window.matchMedia("(prefers-color-scheme: light)").matches);
+          var root = document.documentElement;
+          root.setAttribute("data-theme", isLight ? "light" : "dark");
+          root.classList.toggle("dark", !isLight);
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      html, body, #root {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #070708;
+        color: #f4f4f5;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      html[data-theme="light"],
+      html[data-theme="light"] body,
+      html[data-theme="light"] #root {
+        background: #f2f1ec;
+        color: #18181b;
+      }
+      @media (prefers-color-scheme: light) {
+        html:not([data-theme="dark"]),
+        html:not([data-theme="dark"]) body,
+        html:not([data-theme="dark"]) #root {
+          background: #f2f1ec;
+          color: #18181b;
+        }
+      }
+      .gv-boot {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        height: 100%;
+        width: 100%;
+      }
+      .gv-boot-ring {
+        width: 28px;
+        height: 28px;
+        border-radius: 9999px;
+        border: 2px solid #2c2c34;
+        border-top-color: #38bdf8;
+        animation: gv-spin 0.65s linear infinite;
+      }
+      html[data-theme="light"] .gv-boot-ring {
+        border-color: #d5d2c8;
+        border-top-color: #0369a1;
+      }
+      .gv-boot-label {
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        color: #a1a1aa;
+      }
+      html[data-theme="light"] .gv-boot-label {
+        color: #52525b;
+      }
+      @keyframes gv-spin {
+        to { transform: rotate(360deg); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .gv-boot-ring {
+          animation-duration: 2s;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="gv-boot" aria-busy="true">
+        <img src="/logo.png" alt="GeoViz" width="44" height="44" style="border-radius: 10px;" />
+        <div class="gv-boot-ring"></div>
+        <span class="gv-boot-label">GeoViz</span>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
